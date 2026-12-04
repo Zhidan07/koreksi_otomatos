@@ -1,0 +1,43 @@
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api.routes.exams import router as exams_router
+from app.core.config import settings
+from app.core.database import Base, engine
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Menyiapkan tabel database dan direktori penyimpanan saat server mulai."""
+    Base.metadata.create_all(bind=engine)
+    settings.uploads_dir.mkdir(parents=True, exist_ok=True)
+    settings.overlays_dir.mkdir(parents=True, exist_ok=True)
+    settings.templates_dir.mkdir(parents=True, exist_ok=True)
+    yield
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(
+        title=settings.app_name,
+        version=settings.app_version,
+        lifespan=lifespan,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.include_router(exams_router, prefix=settings.api_prefix)
+
+    @app.get("/health")
+    def health_check() -> dict[str, str]:
+        return {"status": "ok", "version": settings.app_version}
+
+    return app
+
+
+app = create_app()

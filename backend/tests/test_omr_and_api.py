@@ -1,0 +1,178 @@
+import cv2
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.core.config import settings
+from app.core.database import Base, get_db
+from app.main import create_app
+from app.services.omr.layout import render_ljk_template
+from app.services.omr.processor import read_omr_sheet
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    db_file = tmp_path / "test.db"
+    test_engine = create_engine(
+        f"sqlite:///{db_file.as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
+    testing_session_local = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+    Base.metadata.create_all(bind=test_engine)
+
+    monkeypatch.setattr(settings, "storage_dir", tmp_path / "storage")
+
+    def override_get_db():
+        db = testing_session_local()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app = create_app()
+    app.dependency_overrides[get_db] = override_get_db
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+def _make_skewed_photo(sheet: np.ndarray) -> np.ndarray:
+    """Mensimulasikan foto LJK miring di atas meja dengan pencahayaan tidak merata."""
+    h, w = sheet.shape[:2]
+    pad = 140
+    bg = np.full((h + pad * 2, w + pad * 2, 3), 185, dtype=np.uint8)
+    bg[pad : pad + h, pad : pad + w] = sheet
+
+    center = (bg.shape[1] / 2.0, bg.shape[0] / 2.0)
+    rot_mat = cv2.getRotationMatrix2D(center, angle=6.5, scale=0.92)
+    rotated = cv2.warpAffine(
+        bg,
+        rot_mat,
+        (bg.shape[1], bg.shape[0]),
+        borderValue=(170, 170, 170),
+    )
+
+    # Tambahkan gradien pencahayaan halus
+    yy = np.linspace(0.82, 1.05, rotated.shape[0], dtype=np.float32)[:, None, None]
+    lit = np.clip(rotated.astype(np.float32) * yy, 0, 255).astype(np.uint8)
+    return lit
+
+
+def test_omr_reads_skewed_sheet_accurately():
+    sample_answers = {
+        1: "A",
+        2: "B",
+        3: "C",
+        4: "D",
+        5: "E",
+        6: "A",
+        7: "C",
+        8: ["B", "D"],  # Jawaban ganda
+        # 9 dikosongkan
+        10: "E",
+    }
+    sheet = render_ljk_template(
+        title="Ujian Matematika",
+        total_questions=10,
+        choices_count=5,
+        sample_answers=sample_answers,
+    )
+    skewed = _make_skewed_photo(sheet)
+
+    omr_out = read_omr_sheet(skewed, total_questions=10, choices_count=5)
+    assert omr_out.aligned_with_markers is True
+    assert omr_out.detected_answers[1].detected_answer == "A"
+    assert omr_out.detected_answers[2].detected_answer == "B"
+    assert omr_out.detected_answers[5].detected_answer == "E"
+    assert omr_out.detected_answers[8].detected_answer == "MULTIPLE"
+    assert omr_out.detected_answers[8].needs_review is True
+    assert omr_out.detected_answers[9].detected_answer is None
+    assert omr_out.detected_answers[10].detected_answer == "E"
+
+
+def test_end_to_end_exam_omr_and_review_flow(client: TestClient):
+    answer_key = ["A", "B", "C", "D", "E", "A", "B", "C", "D", "E"]
+    exam_payload = {
+        "title": "UTS Informatika",
+        "subject": "Pemrograman Dasar",
+        "total_questions": 10,
+        "choices_count": 5,
+        "correct_score": 10.0,
+        "wrong_score": 0.0,
+        "blank_score": 0.0,
+        "questions": [
+            {"number": i + 1, "answer_key": ans, "weight": 1.0}
+            for i, ans in enumerate(answer_key)
+        ],
+    }
+    res_exam = client.post("/api/v1/exams", json=exam_payload)
+    assert res_exam.status_code == 201
+    exam_id = res_exam.json()["id"]
+
+    # Cek template LJK dapat diunduh
+    res_tpl = client.get(f"/api/v1/exams/{exam_id}/ljk-template")
+    assert res_tpl.status_code == 200
+    assert res_tpl.headers["content-type"] == "image/png"
+
+    # Buat lembar jawaban siswa: 8 benar, 1 salah (#2=A), 1 ganda (#8=B,D)
+    student_answers = {
+        1: "A",
+        2: "A",  # salah (kunci B)
+        3: "C",
+        4: "D",
+        5: "E",
+        6: "A",
+        7: "B",
+        8: ["B", "D"],  # ganda (kunci C)
+        9: "D",
+        10: "E",
+    }
+    sheet = render_ljk_template(
+        title="UTS Informatika",
+        total_questions=10,
+        choices_count=5,
+        sample_answers=student_answers,
+    )
+    skewed = _make_skewed_photo(sheet)
+    ok, encoded = cv2.imencode(".png", skewed)
+    assert ok
+
+    res_sub = client.post(
+        f"/api/v1/exams/{exam_id}/submissions/omr",
+        data={"student_name": "Budi Santoso", "student_identifier": "2026001"},
+        files={"file": ("budi.png", encoded.tobytes(), "image/png")},
+    )
+    assert res_sub.status_code == 201
+    sub_data = res_sub.json()
+    submission_id = sub_data["id"]
+    assert sub_data["correct_count"] == 8
+    assert sub_data["wrong_count"] == 2
+    assert sub_data["total_score"] == 80.0
+    assert sub_data["needs_review"] is True
+    assert sub_data["status"] == "needs_review"
+
+    # Cek overlay tersedia
+    res_overlay = client.get(f"/api/v1/submissions/{submission_id}/overlay")
+    assert res_overlay.status_code == 200
+    assert res_overlay.headers["content-type"] == "image/png"
+
+    # Pengajar mereview soal #8 menjadi C
+    res_rev = client.patch(
+        f"/api/v1/submissions/{submission_id}/review",
+        json={"overrides": [{"question_number": 8, "corrected_answer": "C"}]},
+    )
+    assert res_rev.status_code == 200
+    rev_data = res_rev.json()
+    assert rev_data["correct_count"] == 9
+    assert rev_data["total_score"] == 90.0
+    assert rev_data["needs_review"] is False
+    assert rev_data["status"] == "reviewed"
+
+    # Cek analisis butir soal
+    res_stats = client.get(f"/api/v1/exams/{exam_id}/analysis")
+    assert res_stats.status_code == 200
+    stats = res_stats.json()
+    assert len(stats) == 10
+    assert stats[1]["accuracy_rate"] == 0.0  # soal #2 salah
+    assert stats[7]["accuracy_rate"] == 100.0  # soal #8 setelah review benar
