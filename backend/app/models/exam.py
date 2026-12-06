@@ -19,6 +19,39 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+class Student(Base):
+    """Master data siswa hasil impor Excel/CSV atau input manual."""
+
+    __tablename__ = "students"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    student_identifier: Mapped[str | None] = mapped_column(
+        String(64), unique=True, nullable=True, index=True
+    )
+    full_name: Mapped[str] = mapped_column(String(150), nullable=False, index=True)
+    class_name: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+    submissions: Mapped[list["Submission"]] = relationship(back_populates="student")
+
+
+class Subject(Base):
+    """Master data mata pelajaran yang dapat ditambah/dikelola oleh guru."""
+
+    __tablename__ = "subjects"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    name: Mapped[str] = mapped_column(String(120), unique=True, nullable=False, index=True)
+    arabic_name: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    grade_levels: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    sks: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
 class Exam(Base):
     """Representasi paket ujian dan konfigurasi penilaian."""
 
@@ -27,11 +60,16 @@ class Exam(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     subject: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    target_class: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    grading_mode: Mapped[str] = mapped_column(String(32), default="omr_hybrid", nullable=False)
+    arabic_mode: Mapped[str] = mapped_column(String(32), default="standard", nullable=False)
     total_questions: Mapped[int] = mapped_column(Integer, nullable=False)
     choices_count: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
     correct_score: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
     wrong_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     blank_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    question_sheet_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    question_sheet_notes: Mapped[str | None] = mapped_column(String(30000), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
@@ -46,6 +84,20 @@ class Exam(Base):
         cascade="all, delete-orphan",
         order_by="Submission.created_at.desc()",
     )
+
+    @property
+    def mc_count(self) -> int:
+        if not self.questions:
+            return self.total_questions
+        return sum(1 for q in self.questions if q.question_type == "multiple_choice")
+
+    @property
+    def short_answer_count(self) -> int:
+        return sum(1 for q in self.questions if q.question_type == "short_answer")
+
+    @property
+    def essay_count(self) -> int:
+        return sum(1 for q in self.questions if q.question_type == "essay")
 
 
 class Question(Base):
@@ -70,7 +122,7 @@ class Question(Base):
 
 
 class Submission(Base):
-    """Lembar jawaban siswa beserta ringkasan hasil koreksi."""
+    """Lembar jawaban siswa beserta ringkasan hasil koreksi & pencocokan siswa."""
 
     __tablename__ = "submissions"
 
@@ -78,8 +130,15 @@ class Submission(Base):
     exam_id: Mapped[int] = mapped_column(
         ForeignKey("exams.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    student_id: Mapped[int | None] = mapped_column(
+        ForeignKey("students.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     student_name: Mapped[str] = mapped_column(String(150), nullable=False)
     student_identifier: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    class_name: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    extracted_name: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    name_match_score: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+
     source_type: Mapped[str] = mapped_column(String(32), default="omr_image", nullable=False)
     original_file_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     overlay_file_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
@@ -92,11 +151,13 @@ class Submission(Base):
     blank_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     needs_review: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="graded", nullable=False)
+    ai_analysis_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
 
     exam: Mapped["Exam"] = relationship(back_populates="submissions")
+    student: Mapped["Student | None"] = relationship(back_populates="submissions")
     results: Mapped[list["GradingResult"]] = relationship(
         back_populates="submission",
         cascade="all, delete-orphan",

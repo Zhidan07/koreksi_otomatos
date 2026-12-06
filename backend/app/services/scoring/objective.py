@@ -1,5 +1,10 @@
 from dataclasses import dataclass
 
+from app.services.scoring.arabic import (
+    match_arabic_or_latin_answer,
+    normalize_choice_token,
+)
+
 
 @dataclass
 class DetectedAnswer:
@@ -46,8 +51,9 @@ def grade_objective_questions(
     correct_score: float = 1.0,
     wrong_score: float = 0.0,
     blank_score: float = 0.0,
+    arabic_mode: str = "standard",
 ) -> ScoringReport:
-    """Menilai seluruh soal objektif berdasarkan kunci, bobot, dan aturan skor."""
+    """Menilai soal PG, Isian/Melengkapi Istilah, dan Esai (mendukung mode Bahasa Arab)."""
     items: list[ScoredItem] = []
     total_score = 0.0
     max_score = 0.0
@@ -57,8 +63,10 @@ def grade_objective_questions(
     any_review = False
 
     for question in sorted(questions, key=lambda q: q.number):
+        q_type = getattr(question, "question_type", "multiple_choice") or "multiple_choice"
         weight = float(question.weight)
-        expected = question.answer_key.strip().upper()
+        expected_raw = question.answer_key.strip()
+        expected_mc = normalize_choice_token(expected_raw)
         max_score += correct_score * weight
 
         detected_obj = detected_answers.get(question.number)
@@ -73,26 +81,103 @@ def grade_objective_questions(
             item_review = bool(detected_obj.needs_review)
             notes = detected_obj.notes
 
-        normalized = raw_answer.strip().upper() if raw_answer else None
+        if q_type == "multiple_choice":
+            normalized = (
+                normalize_choice_token(raw_answer)
+                if raw_answer and raw_answer.strip()
+                else None
+            )
+            expected_display = expected_mc
 
-        if not normalized:
-            is_correct = False
-            score = blank_score * weight
-            blank_count += 1
-        elif normalized == "MULTIPLE":
-            is_correct = False
-            score = wrong_score * weight
-            wrong_count += 1
-            item_review = True
-            notes = notes or "Terdeteksi lebih dari satu pilihan terisi."
-        elif normalized == expected:
-            is_correct = True
-            score = correct_score * weight
-            correct_count += 1
-        else:
-            is_correct = False
-            score = wrong_score * weight
-            wrong_count += 1
+            if not normalized:
+                is_correct = False
+                score = blank_score * weight
+                blank_count += 1
+            elif normalized == "MULTIPLE":
+                is_correct = False
+                score = wrong_score * weight
+                wrong_count += 1
+                item_review = True
+                notes = notes or "Terdeteksi lebih dari satu pilihan terisi."
+            elif normalized == expected_mc:
+                is_correct = True
+                score = correct_score * weight
+                correct_count += 1
+            else:
+                is_correct = False
+                score = wrong_score * weight
+                wrong_count += 1
+
+        elif q_type == "short_answer":
+            normalized = raw_answer.strip() if raw_answer and raw_answer.strip() else None
+            expected_display = expected_raw
+
+            if not normalized:
+                is_correct = False
+                score = blank_score * weight
+                blank_count += 1
+                item_review = True
+                notes = notes or "Isian / istilah perlu dicek atau dinilai AI."
+            elif normalized.upper() in {"BENAR", "100%"}:
+                is_correct = True
+                score = correct_score * weight
+                correct_count += 1
+            elif normalized.upper() in {"SEBAGIAN", "50%"}:
+                is_correct = True
+                score = (correct_score * weight) * 0.5
+                correct_count += 1
+            else:
+                matched, harakat_note = match_arabic_or_latin_answer(
+                    normalized, expected_raw, arabic_mode=arabic_mode
+                )
+                is_correct = matched
+                score = (correct_score * weight) if matched else (wrong_score * weight)
+                if matched:
+                    correct_count += 1
+                else:
+                    wrong_count += 1
+                    if harakat_note:
+                        notes = harakat_note
+                        item_review = True
+
+        else:  # essay
+            normalized = raw_answer.strip() if raw_answer and raw_answer.strip() else None
+            expected_display = expected_raw
+
+            if not normalized:
+                is_correct = False
+                score = blank_score * weight
+                blank_count += 1
+                item_review = True
+                notes = notes or "Soal esai perlu penilaian AI / ustadz."
+            elif normalized.upper() in {"BENAR", "100%"}:
+                is_correct = True
+                score = correct_score * weight
+                correct_count += 1
+            elif normalized.upper() in {"SEBAGIAN", "50%"}:
+                is_correct = True
+                score = (correct_score * weight) * 0.5
+                correct_count += 1
+            elif normalized.upper() in {"SALAH", "0%"}:
+                is_correct = False
+                score = wrong_score * weight
+                wrong_count += 1
+            else:
+                matched, harakat_note = match_arabic_or_latin_answer(
+                    normalized, expected_raw, arabic_mode=arabic_mode
+                )
+                is_correct = matched
+                score = (correct_score * weight) if matched else (wrong_score * weight)
+                if matched:
+                    correct_count += 1
+                else:
+                    wrong_count += 1
+                    item_review = True
+                    notes = (
+                        notes
+                        or harakat_note
+                        or "Periksa kesesuaian jawaban esai dengan rubrik."
+                    )
 
         if item_review:
             any_review = True
@@ -102,7 +187,7 @@ def grade_objective_questions(
             ScoredItem(
                 question_number=question.number,
                 detected_answer=normalized,
-                expected_answer=expected,
+                expected_answer=expected_display,
                 is_correct=is_correct,
                 score_awarded=round(score, 4),
                 confidence=round(confidence, 4),

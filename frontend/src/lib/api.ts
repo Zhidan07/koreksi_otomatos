@@ -1,23 +1,60 @@
 export const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000/api/v1";
 
+export interface StudentItem {
+  id: number;
+  full_name: string;
+  student_identifier: string | null;
+  class_name: string | null;
+  created_at: string;
+}
+
+export interface StudentImportSummary {
+  inserted: number;
+  updated: number;
+  skipped: number;
+  total_students: number;
+}
+
+export interface SubjectItem {
+  id: number;
+  name: string;
+  arabic_name: string | null;
+  grade_levels: string | null;
+  sks: number | null;
+  created_at: string;
+}
+
 export interface QuestionItem {
   id?: number;
   number: number;
   question_type: string;
   answer_key: string;
   weight: number;
+  rubric_json?: {
+    prompt?: string;
+    section_number?: number;
+    [key: string]: unknown;
+  } | null;
 }
 
 export interface ExamSummary {
   id: number;
   title: string;
   subject: string | null;
+  target_class: string | null;
+  grading_mode: string;
+  arabic_mode: string;
   total_questions: number;
+  mc_count: number;
+  short_answer_count: number;
+  essay_count: number;
   choices_count: number;
   correct_score: number;
   wrong_score: number;
   blank_score: number;
+  question_sheet_path: string | null;
+  question_sheet_notes: string | null;
   created_at: string;
 }
 
@@ -28,7 +65,7 @@ export interface ExamDetail extends ExamSummary {
 export interface GradingResultItem {
   id: number;
   question_number: number;
-  detected_answer: string | None;
+  detected_answer: string | null;
   expected_answer: string;
   is_correct: boolean;
   score_awarded: number;
@@ -37,11 +74,27 @@ export interface GradingResultItem {
   notes: string | null;
 }
 
+export interface AIAnalysisResult {
+  provider_used: string;
+  has_question_sheet_ref: boolean;
+  mastery_level: string;
+  summary: string;
+  strengths: string[];
+  weaknesses: string[];
+  review_recommendations: string[];
+  study_advice: string;
+  fallback_reason?: string;
+}
+
 export interface SubmissionSummary {
   id: number;
   exam_id: number;
+  student_id: number | null;
   student_name: string;
   student_identifier: string | null;
+  class_name: string | null;
+  extracted_name: string | null;
+  name_match_score: number;
   source_type: string;
   overlay_file_path: string | null;
   total_score: number;
@@ -52,6 +105,7 @@ export interface SubmissionSummary {
   blank_count: number;
   needs_review: boolean;
   status: string;
+  ai_analysis_json: AIAnalysisResult | null;
   created_at: string;
 }
 
@@ -59,12 +113,29 @@ export interface SubmissionDetail extends SubmissionSummary {
   results: GradingResultItem[];
 }
 
+export interface BatchGradingResponse {
+  processed_count: number;
+  auto_matched_count: number;
+  needs_review_count: number;
+  submissions: SubmissionSummary[];
+}
+
 export interface ItemAnalysisStat {
   question_number: number;
+  question_type: string;
+  section_number: number | null;
+  prompt_snippet: string | null;
   answer_key: string;
   total_attempts: number;
   correct_count: number;
   accuracy_rate: number;
+}
+
+export interface AIStatusResponse {
+  mode: string;
+  model: string;
+  has_gemini_key?: boolean;
+  masked_key?: string;
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -73,7 +144,17 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     let message = `Request gagal (${res.status})`;
     try {
       const body = await res.json();
-      if (body?.detail) message = String(body.detail);
+      if (typeof body?.detail === "string") {
+        message = body.detail;
+      } else if (Array.isArray(body?.detail)) {
+        message = body.detail
+          .map((item: { loc?: Array<string | number>; msg?: string }) =>
+            item?.msg
+              ? `${String((item.loc ?? []).slice(-1)[0] ?? "input")}: ${item.msg}`
+              : JSON.stringify(item),
+          )
+          .join("; ");
+      }
     } catch {
       // Abaikan jika respons bukan JSON
     }
@@ -83,11 +164,96 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getAiStatus: () => requestJson<AIStatusResponse>(`${API_BASE_URL}/ai/status`),
+  updateAiConfig: (payload: {
+    gemini_api_key?: string | null;
+    gemini_model?: string;
+    clear_key?: boolean;
+  }) =>
+    requestJson<AIStatusResponse>(`${API_BASE_URL}/ai/config`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  // Students DB
+  listStudents: (params?: { class_name?: string; q?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.class_name) sp.set("class_name", params.class_name);
+    if (params?.q) sp.set("q", params.q);
+    const qs = sp.toString();
+    return requestJson<StudentItem[]>(`${API_BASE_URL}/students${qs ? `?${qs}` : ""}`);
+  },
+  listStudentClasses: () => requestJson<string[]>(`${API_BASE_URL}/students/classes`),
+  createStudent: (payload: {
+    full_name: string;
+    student_identifier?: string | null;
+    class_name?: string | null;
+  }) =>
+    requestJson<StudentItem>(`${API_BASE_URL}/students`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  importStudentsFile: (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return requestJson<StudentImportSummary>(`${API_BASE_URL}/students/import`, {
+      method: "POST",
+      body: fd,
+    });
+  },
+  deleteStudent: async (studentId: number) => {
+    const res = await fetch(`${API_BASE_URL}/students/${studentId}`, { method: "DELETE" });
+    if (!res.ok) throw new Error("Gagal menghapus data siswa.");
+  },
+
+  // Subjects DB
+  listSubjects: () => requestJson<SubjectItem[]>(`${API_BASE_URL}/subjects`),
+  createSubject: (payload: {
+    name: string;
+    arabic_name?: string | null;
+    grade_levels?: string | null;
+    sks?: number | null;
+  }) =>
+    requestJson<SubjectItem>(`${API_BASE_URL}/subjects`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  deleteSubject: async (subjectId: number) => {
+    const res = await fetch(`${API_BASE_URL}/subjects/${subjectId}`, { method: "DELETE" });
+    if (!res.ok) throw new Error("Gagal menghapus mata pelajaran.");
+  },
+
+  // Exams & Grading
   listExams: () => requestJson<ExamSummary[]>(`${API_BASE_URL}/exams`),
   getExam: (examId: number) => requestJson<ExamDetail>(`${API_BASE_URL}/exams/${examId}`),
+  updateExamQuestions: (
+    examId: number,
+    payload: {
+      choices_count: number;
+      correct_score: number;
+      grading_mode?: string;
+      arabic_mode?: string;
+      questions: QuestionItem[];
+    },
+  ) =>
+    requestJson<ExamDetail>(`${API_BASE_URL}/exams/${examId}/questions`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  deleteExam: async (examId: number) => {
+    const res = await fetch(`${API_BASE_URL}/exams/${examId}`, { method: "DELETE" });
+    if (!res.ok) throw new Error("Gagal menghapus paket ujian.");
+  },
   createExam: (payload: {
     title: string;
     subject: string | null;
+    target_class: string | null;
+    grading_mode?: string;
+    arabic_mode?: string;
     total_questions: number;
     choices_count: number;
     correct_score: number;
@@ -100,30 +266,67 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
+  uploadQuestionSheet: (examId: number, formData: FormData) =>
+    requestJson<ExamDetail>(`${API_BASE_URL}/exams/${examId}/question-sheet`, {
+      method: "POST",
+      body: formData,
+    }),
   listSubmissions: (examId: number) =>
     requestJson<SubmissionSummary[]>(`${API_BASE_URL}/exams/${examId}/submissions`),
+  getMissingStudents: (examId: number) =>
+    requestJson<StudentItem[]>(`${API_BASE_URL}/exams/${examId}/missing-students`),
   getSubmission: (submissionId: number) =>
     requestJson<SubmissionDetail>(`${API_BASE_URL}/submissions/${submissionId}`),
-  uploadOmrSubmission: (
+  uploadBatchOmr: (
     examId: number,
-    formData: FormData,
-  ) =>
+    files: File[],
+    pdfMode: "auto" | "per_file" | "per_page" = "auto",
+  ) => {
+    const fd = new FormData();
+    for (const f of files) {
+      fd.append("files", f);
+    }
+    fd.append("pdf_mode", pdfMode);
+    return requestJson<BatchGradingResponse>(
+      `${API_BASE_URL}/exams/${examId}/submissions/batch-omr`,
+      {
+        method: "POST",
+        body: fd,
+      },
+    );
+  },
+  uploadOmrSubmission: (examId: number, formData: FormData) =>
     requestJson<SubmissionDetail>(`${API_BASE_URL}/exams/${examId}/submissions/omr`, {
       method: "POST",
       body: formData,
     }),
+  runAiAnalysis: (submissionId: number) =>
+    requestJson<SubmissionDetail>(`${API_BASE_URL}/submissions/${submissionId}/ai-analyze`, {
+      method: "POST",
+    }),
+  regradeWithAi: (submissionId: number) =>
+    requestJson<SubmissionDetail>(`${API_BASE_URL}/submissions/${submissionId}/ai-regrade`, {
+      method: "POST",
+    }),
   reviewSubmission: (
     submissionId: number,
-    overrides: Array<{ question_number: number; corrected_answer: string | null }>,
+    payload: {
+      student_id?: number | null;
+      student_name?: string | null;
+      overrides: Array<{ question_number: number; corrected_answer: string | null }>;
+    },
   ) =>
     requestJson<SubmissionDetail>(`${API_BASE_URL}/submissions/${submissionId}/review`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ overrides }),
+      body: JSON.stringify(payload),
     }),
   getAnalysis: (examId: number) =>
     requestJson<ItemAnalysisStat[]>(`${API_BASE_URL}/exams/${examId}/analysis`),
   ljkTemplateUrl: (examId: number) => `${API_BASE_URL}/exams/${examId}/ljk-template`,
+  questionSheetUrl: (examId: number) => `${API_BASE_URL}/exams/${examId}/question-sheet`,
+  exportXlsxUrl: (examId: number) => `${API_BASE_URL}/exams/${examId}/export/xlsx`,
+  exportCsvUrl: (examId: number) => `${API_BASE_URL}/exams/${examId}/export/csv`,
   overlayImageUrl: (submissionId: number, cacheBust?: number) =>
     `${API_BASE_URL}/submissions/${submissionId}/overlay${cacheBust ? `?v=${cacheBust}` : ""}`,
 };

@@ -23,6 +23,8 @@ def client(tmp_path, monkeypatch):
     Base.metadata.create_all(bind=test_engine)
 
     monkeypatch.setattr(settings, "storage_dir", tmp_path / "storage")
+    monkeypatch.setattr(settings, "gemini_api_key", None)
+    monkeypatch.setattr(settings, "openai_api_key", None)
 
     def override_get_db():
         db = testing_session_local()
@@ -176,3 +178,47 @@ def test_end_to_end_exam_omr_and_review_flow(client: TestClient):
     assert len(stats) == 10
     assert stats[1]["accuracy_rate"] == 0.0  # soal #2 salah
     assert stats[7]["accuracy_rate"] == 100.0  # soal #8 setelah review benar
+
+    # Cek update kunci jawaban ujian (ubah kunci soal #2 dari B ke A -> siswa jadi benar semua!)
+    updated_key = ["A", "A", "C", "D", "E", "A", "B", "C", "D", "E"]
+    res_upd_key = client.put(
+        f"/api/v1/exams/{exam_id}/questions",
+        json={
+            "choices_count": 5,
+            "correct_score": 10.0,
+            "questions": [
+                {"number": i + 1, "answer_key": ans, "weight": 1.0}
+                for i, ans in enumerate(updated_key)
+            ],
+        },
+    )
+    assert res_upd_key.status_code == 200
+    res_stats_after = client.get(f"/api/v1/exams/{exam_id}/analysis")
+    assert res_stats_after.json()[1]["answer_key"] == "A"
+    assert res_stats_after.json()[1]["accuracy_rate"] == 100.0
+
+    # Cek status AI, upload lembar soal referensi, dan jalankan analisis AI lembar jawaban
+    res_ai_status = client.get("/api/v1/ai/status")
+    assert res_ai_status.status_code == 200
+    assert res_ai_status.json()["mode"] == "local_diagnostic"
+
+    res_qsheet = client.post(
+        f"/api/v1/exams/{exam_id}/question-sheet",
+        data={"notes": "1-5 Logika Dasar, 6-10 Struktur Data"},
+        files={"file": ("soal.txt", b"1. Apa output program berikut?", "text/plain")},
+    )
+    assert res_qsheet.status_code == 200
+    assert res_qsheet.json()["question_sheet_path"] is not None
+
+    res_ai = client.post(f"/api/v1/submissions/{submission_id}/ai-analyze")
+    assert res_ai.status_code == 200
+    ai_json = res_ai.json()["ai_analysis_json"]
+    assert ai_json["has_question_sheet_ref"] is True
+    assert ai_json["provider_used"] == "local_diagnostic"
+    assert "mastery_level" in ai_json
+
+    # Hapus paket ujian
+    res_del = client.delete(f"/api/v1/exams/{exam_id}")
+    assert res_del.status_code == 204
+    assert client.get(f"/api/v1/exams/{exam_id}").status_code == 404
+

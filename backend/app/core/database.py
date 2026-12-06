@@ -1,6 +1,7 @@
 from collections.abc import Generator
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.core.config import settings
@@ -19,6 +20,37 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 class Base(DeclarativeBase):
     """Base class untuk semua model SQLAlchemy."""
+
+
+def ensure_schema_columns(target_engine: Engine) -> None:
+    """Menambahkan kolom baru secara aman pada database yang sudah ada (SQLite/PostgreSQL)."""
+    inspector = inspect(target_engine)
+    migrations = {
+        "exams": {
+            "target_class": "VARCHAR(80)",
+            "grading_mode": "VARCHAR(32) DEFAULT 'omr_hybrid'",
+            "arabic_mode": "VARCHAR(32) DEFAULT 'standard'",
+            "question_sheet_path": "VARCHAR(500)",
+            "question_sheet_notes": "VARCHAR(30000)",
+        },
+        "submissions": {
+            "student_id": "INTEGER",
+            "class_name": "VARCHAR(80)",
+            "extracted_name": "VARCHAR(150)",
+            "name_match_score": "FLOAT DEFAULT 1.0",
+            "ai_analysis_json": "JSON",
+        },
+    }
+    with target_engine.begin() as conn:
+        for table_name, columns in migrations.items():
+            if not inspector.has_table(table_name):
+                continue
+            existing = {col["name"] for col in inspector.get_columns(table_name)}
+            for col_name, col_type in columns.items():
+                if col_name not in existing:
+                    conn.execute(
+                        text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}")
+                    )
 
 
 def get_db() -> Generator[Session, None, None]:

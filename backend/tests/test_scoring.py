@@ -41,3 +41,4 @@ def test_objective_scoring_with_weights_and_negative_marking():
     assert report.blank_count == 1
     assert report.needs_review is True
     assert report.items[3].needs_review is True
+

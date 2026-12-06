@@ -2,8 +2,9 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Koreksi Otomatos - Dashboard Penilaian LJK",
-  description: "Sistem koreksi soal otomatis berbasis OMR dan AI",
+  title: "Koreksi Otomatos | Platform Koreksi LJK & Analisis AI",
+  description:
+    "Sistem koreksi soal otomatis berbasis OMR dan analisis AI dengan referensi lembar soal",
 };
 
 export default function RootLayout({
@@ -13,7 +14,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="id">
-      <body className="min-h-screen bg-slate-50 text-slate-900 antialiased">
+      <body className="min-h-screen bg-slate-50 font-sans text-slate-900 antialiased">
         {children}
       </body>
     </html>

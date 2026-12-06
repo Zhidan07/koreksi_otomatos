@@ -104,6 +104,7 @@ def render_ljk_template(
     choices_count: int = 5,
     subject: str | None = None,
     sample_answers: dict[int, str | list[str]] | None = None,
+    student_name_text: str | None = None,
 ) -> np.ndarray:
     """Menghasilkan gambar LJK standar (1000x1400) siap cetak atau untuk uji simulasi."""
     canvas = np.full((CANVAS_HEIGHT, CANVAS_WIDTH, 3), 255, dtype=np.uint8)
@@ -138,9 +139,14 @@ def render_ljk_template(
         1,
         cv2.LINE_AA,
     )
+    name_line = (
+        f"Nama Siswa : {student_name_text[:38]}"
+        if student_name_text
+        else "Nama Siswa : ________________________________________"
+    )
     cv2.putText(
         canvas,
-        "Nama Siswa : ________________________________________",
+        name_line,
         (140, 170),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.58,
@@ -213,3 +219,4 @@ def render_ljk_template(
                 )
 
     return canvas
+

@@ -62,12 +62,12 @@ def _find_corner_markers(gray: np.ndarray) -> np.ndarray | None:
         if not (min_area <= area <= max_area):
             continue
 
-        x, y, w, h = cv2.boundingRect(cnt)
-        if w == 0 or h == 0:
+        (_, _), (rw, rh), _ = cv2.minAreaRect(cnt)
+        if rw == 0 or rh == 0:
             continue
-        aspect = w / float(h)
-        extent = area / float(w * h)
-        if not (0.70 <= aspect <= 1.40 and extent >= 0.80):
+        aspect = max(rw, rh) / min(rw, rh)
+        extent = area / float(rw * rh)
+        if not (aspect <= 1.40 and extent >= 0.82):
             continue
 
         peri = cv2.arcLength(cnt, True)
@@ -293,13 +293,13 @@ def render_grading_overlay(
                     cv2.LINE_AA,
                 )
 
-    # Stamp badge skor di pojok kanan atas area header
-    cv2.rectangle(overlay, (670, 56), (875, 130), (245, 248, 255), -1)
-    cv2.rectangle(overlay, (670, 56), (875, 130), (30, 90, 200), 2)
+    # Stamp badge nilai skala 0-100 di pojok kanan atas area header
+    cv2.rectangle(overlay, (665, 56), (880, 130), (245, 248, 255), -1)
+    cv2.rectangle(overlay, (665, 56), (880, 130), (30, 90, 200), 2)
     cv2.putText(
         overlay,
-        f"SKOR: {total_score:g}/{max_score:g}",
-        (684, 88),
+        f"NILAI: {percentage:.1f} / 100",
+        (678, 88),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.58,
         (20, 40, 140),
@@ -308,10 +308,10 @@ def render_grading_overlay(
     )
     cv2.putText(
         overlay,
-        f"Nilai: {percentage:.1f}%",
-        (684, 118),
+        f"Poin: {total_score:g}/{max_score:g}",
+        (678, 118),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.58,
+        0.52,
         (30, 130, 50),
         2,
         cv2.LINE_AA,
