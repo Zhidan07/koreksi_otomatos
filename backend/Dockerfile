@@ -14,7 +14,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt pytest ruff
 
+COPY pyproject.toml ./
 COPY app ./app
+COPY tests ./tests
 
 RUN mkdir -p /app/storage/uploads /app/storage/overlays /app/storage/templates /app/storage/question_sheets
 

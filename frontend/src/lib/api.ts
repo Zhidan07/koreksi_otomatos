@@ -1,5 +1,27 @@
-export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000/api/v1";
+export const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "/api/v1";
+
+export interface TeacherItem {
+  id: number;
+  username: string;
+  full_name: string;
+  created_at: string;
+  last_login_at: string | null;
+}
+
+export interface AuthStatusResponse {
+  has_teacher: boolean;
+  teacher: TeacherItem | null;
+}
+
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
 
 export interface StudentItem {
   id: number;
@@ -139,7 +161,10 @@ export interface AIStatusResponse {
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const res = await fetch(url, { credentials: "include", ...init });
+  if (res.status === 204) {
+    return undefined as T;
+  }
   if (!res.ok) {
     let message = `Request gagal (${res.status})`;
     try {
@@ -158,12 +183,36 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // Abaikan jika respons bukan JSON
     }
-    throw new Error(message);
+    throw new ApiError(message, res.status);
   }
   return res.json() as Promise<T>;
 }
 
 export const api = {
+  // Autentikasi guru (sesi cookie httpOnly)
+  authStatus: () => requestJson<AuthStatusResponse>(`${API_BASE_URL}/auth/status`),
+  login: (payload: { username: string; password: string }) =>
+    requestJson<TeacherItem>(`${API_BASE_URL}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  register: (payload: { username: string; full_name: string; password: string }) =>
+    requestJson<TeacherItem>(`${API_BASE_URL}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  logout: () => requestJson<void>(`${API_BASE_URL}/auth/logout`, { method: "POST" }),
+  me: () => requestJson<TeacherItem>(`${API_BASE_URL}/auth/me`),
+  listTeachers: () => requestJson<TeacherItem[]>(`${API_BASE_URL}/auth/teachers`),
+  createTeacher: (payload: { username: string; full_name: string; password: string }) =>
+    requestJson<TeacherItem>(`${API_BASE_URL}/auth/teachers`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
   getAiStatus: () => requestJson<AIStatusResponse>(`${API_BASE_URL}/ai/status`),
   updateAiConfig: (payload: {
     gemini_api_key?: string | null;
@@ -204,7 +253,10 @@ export const api = {
     });
   },
   deleteStudent: async (studentId: number) => {
-    const res = await fetch(`${API_BASE_URL}/students/${studentId}`, { method: "DELETE" });
+    const res = await fetch(`${API_BASE_URL}/students/${studentId}`, {
+      method: "DELETE",
+      credentials: "include",
+    });
     if (!res.ok) throw new Error("Gagal menghapus data siswa.");
   },
 
@@ -222,7 +274,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   deleteSubject: async (subjectId: number) => {
-    const res = await fetch(`${API_BASE_URL}/subjects/${subjectId}`, { method: "DELETE" });
+    const res = await fetch(`${API_BASE_URL}/subjects/${subjectId}`, {
+      method: "DELETE",
+      credentials: "include",
+    });
     if (!res.ok) throw new Error("Gagal menghapus mata pelajaran.");
   },
 
@@ -245,7 +300,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   deleteExam: async (examId: number) => {
-    const res = await fetch(`${API_BASE_URL}/exams/${examId}`, { method: "DELETE" });
+    const res = await fetch(`${API_BASE_URL}/exams/${examId}`, {
+      method: "DELETE",
+      credentials: "include",
+    });
     if (!res.ok) throw new Error("Gagal menghapus paket ujian.");
   },
   createExam: (payload: {

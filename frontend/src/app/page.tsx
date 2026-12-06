@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   BarChart3,
@@ -15,6 +16,7 @@ import {
   GraduationCap,
   KeyRound,
   Layers,
+  LogOut,
   Plus,
   ScanLine,
   Search,
@@ -22,12 +24,14 @@ import {
   Trash2,
   Upload,
   UserCheck,
+  UserPlus,
   Users,
   X,
 } from "lucide-react";
 import { AiSettingsModal } from "@/components/AiSettingsModal";
 import { AnswerKeyEditorModal } from "@/components/AnswerKeyEditorModal";
 import { StudentDatabaseModal } from "@/components/StudentDatabaseModal";
+import { TeacherAccountsModal } from "@/components/TeacherAccountsModal";
 import { SubjectDatabaseModal } from "@/components/SubjectDatabaseModal";
 import { parseSmartAnswerKey } from "@/lib/answerKeyParser";
 import {
@@ -37,6 +41,7 @@ import {
   type ItemAnalysisStat,
   type StudentItem,
   type SubjectItem,
+  type TeacherItem,
   type SubmissionDetail,
   type SubmissionSummary,
 } from "@/lib/api";
@@ -122,6 +127,7 @@ const SCHOOL_SUBJECT_PRESETS = [
 type WorkspaceTab = "overview" | "detail" | "analysis";
 
 export default function HomePage() {
+  const router = useRouter();
   const [exams, setExams] = useState<ExamSummary[]>([]);
   const [students, setStudents] = useState<StudentItem[]>([]);
   const [subjects, setSubjects] = useState<SubjectItem[]>([]);
@@ -136,6 +142,8 @@ export default function HomePage() {
   const [selectedReviewStudentId, setSelectedReviewStudentId] = useState<string>("");
   const [overlayVersion, setOverlayVersion] = useState<number>(1);
   const [aiStatus, setAiStatus] = useState<AIStatusResponse | null>(null);
+  const [teacher, setTeacher] = useState<TeacherItem | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("overview");
   const [searchExam, setSearchExam] = useState("");
@@ -144,6 +152,7 @@ export default function HomePage() {
   const [showSubjectModal, setShowSubjectModal] = useState(false);
   const [showAnswerKeyModal, setShowAnswerKeyModal] = useState(false);
   const [showAiSettingsModal, setShowAiSettingsModal] = useState(false);
+  const [showTeacherModal, setShowTeacherModal] = useState(false);
   const [showInlineNewSubject, setShowInlineNewSubject] = useState(false);
   const [inlineNewSubjectName, setInlineNewSubjectName] = useState("");
 
@@ -231,8 +240,27 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
-    void loadMasterData();
-  }, [loadMasterData]);
+    let cancelled = false;
+    api
+      .me()
+      .then((current) => {
+        if (cancelled) return;
+        setTeacher(current);
+        setAuthChecked(true);
+      })
+      .catch(() => {
+        if (!cancelled) router.replace("/login");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [router]);
+
+  useEffect(() => {
+    if (authChecked) {
+      void loadMasterData();
+    }
+  }, [authChecked, loadMasterData]);
 
   useEffect(() => {
     if (selectedExamId !== null) {
@@ -544,10 +572,34 @@ export default function HomePage() {
   const hasPendingReviewEdits =
     Object.keys(overrides).length > 0 || studentChangedInReview;
 
+  const teacherInitials = useMemo(() => {
+    if (!teacher) return "G";
+    const parts = teacher.full_name.trim().split(/\s+/).slice(0, 2);
+    return parts.map((part) => part[0]?.toUpperCase() ?? "").join("") || "G";
+  }, [teacher]);
+
+  async function handleLogout() {
+    try {
+      await api.logout();
+    } finally {
+      router.replace("/login");
+    }
+  }
+
+  if (!authChecked) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-slate-50 text-slate-500">
+        <div className="h-8 w-8 animate-spin rounded-full border-2 border-indigo-500 border-t-transparent" />
+        <p className="text-sm">Memeriksa sesi login…</p>
+      </div>
+    );
+  }
+
   return (
-    <div className="min-h-screen bg-gradient-to-br from-slate-50 via-white to-indigo-50/40">
+    <div className="min-h-screen bg-gradient-to-br from-slate-100 via-slate-50 to-indigo-100/40">
       {/* Top Navbar */}
-      <nav className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/85 backdrop-blur-md">
+      <nav className="sticky top-0 z-30 border-b border-slate-200/70 bg-white/80 backdrop-blur-xl">
+        <div className="h-0.5 w-full bg-gradient-to-r from-indigo-600 via-blue-500 to-emerald-400" />
         <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3.5 sm:px-6 lg:px-8">
           <div className="flex items-center gap-3">
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-600 to-blue-600 text-white shadow-sm shadow-indigo-200">
@@ -605,6 +657,36 @@ export default function HomePage() {
               <Plus className="h-4 w-4" />
               Buat Ujian
             </button>
+
+            {teacher && (
+              <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white py-1.5 pl-1.5 pr-1 shadow-xs">
+                <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-indigo-600 to-blue-600 text-[11px] font-bold text-white">
+                  {teacherInitials}
+                </div>
+                <div className="hidden leading-tight sm:block">
+                  <div className="max-w-[9rem] truncate text-[11px] font-semibold text-slate-800">
+                    {teacher.full_name}
+                  </div>
+                  <div className="text-[10px] text-slate-500">@{teacher.username}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowTeacherModal(true)}
+                  title="Kelola akun guru"
+                  className="rounded-lg p-1.5 text-slate-400 transition hover:bg-indigo-50 hover:text-indigo-600"
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  title="Keluar"
+                  className="rounded-lg p-1.5 text-slate-400 transition hover:bg-red-50 hover:text-red-600"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </nav>
@@ -1612,6 +1694,9 @@ export default function HomePage() {
           );
         }}
       />
+      {showTeacherModal && (
+        <TeacherAccountsModal onClose={() => setShowTeacherModal(false)} />
+      )}
 
       {/* Modal Buat Paket Ujian */}
       {showCreateModal && (

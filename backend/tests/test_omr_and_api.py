@@ -11,6 +11,14 @@ from app.main import create_app
 from app.services.omr.layout import render_ljk_template
 from app.services.omr.processor import read_omr_sheet
 
+TEST_TEACHER = {"username": "guru.uji", "full_name": "Guru Uji", "password": "rahasia123"}
+
+
+def login_test_teacher(client: TestClient) -> None:
+    """Mendaftarkan akun guru pertama pada database tes lalu login lewat cookie."""
+    res = client.post("/api/v1/auth/register", json=TEST_TEACHER)
+    assert res.status_code == 201, res.text
+
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
@@ -36,6 +44,7 @@ def client(tmp_path, monkeypatch):
     app = create_app()
     app.dependency_overrides[get_db] = override_get_db
     with TestClient(app) as test_client:
+        login_test_teacher(test_client)
         yield test_client
 
 
@@ -221,4 +230,48 @@ def test_end_to_end_exam_omr_and_review_flow(client: TestClient):
     res_del = client.delete(f"/api/v1/exams/{exam_id}")
     assert res_del.status_code == 204
     assert client.get(f"/api/v1/exams/{exam_id}").status_code == 404
+
+
+def test_ai_vision_failure_returns_502_instead_of_zero_score(client: TestClient):
+    """Mode ai_vision tanpa jalur cadangan: kegagalan AI harus 502, bukan nilai 0."""
+    exam_payload = {
+        "title": "UAS Fiqih Esai",
+        "subject": "Fiqih",
+        "grading_mode": "ai_vision",
+        "total_questions": 2,
+        "choices_count": 5,
+        "correct_score": 50.0,
+        "wrong_score": 0.0,
+        "blank_score": 0.0,
+        "questions": [
+            {"number": 1, "answer_key": "A", "weight": 1.0},
+            {"number": 2, "answer_key": "B", "weight": 1.0},
+        ],
+    }
+    res_exam = client.post("/api/v1/exams", json=exam_payload)
+    assert res_exam.status_code == 201
+    exam_id = res_exam.json()["id"]
+
+    sheet = render_ljk_template(
+        title="UAS Fiqih Esai",
+        total_questions=2,
+        choices_count=5,
+        sample_answers={1: "A", 2: "B"},
+    )
+    ok, encoded = cv2.imencode(".png", sheet)
+    assert ok
+
+    # Fixture menonaktifkan gemini_api_key -> koreksi AI pasti gagal.
+    res_sub = client.post(
+        f"/api/v1/exams/{exam_id}/submissions/omr",
+        data={"student_name": "Siti Aminah"},
+        files={"file": ("siti.png", encoded.tobytes(), "image/png")},
+    )
+    assert res_sub.status_code == 502
+    assert "GEMINI_API_KEY" in res_sub.json()["detail"]
+
+    # Tidak ada submission bernilai 0 yang tersimpan.
+    res_list = client.get(f"/api/v1/exams/{exam_id}/submissions")
+    assert res_list.status_code == 200
+    assert res_list.json() == []
 

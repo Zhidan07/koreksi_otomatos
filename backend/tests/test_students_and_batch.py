@@ -15,6 +15,14 @@ from app.services.omr.layout import render_ljk_template
 from app.services.omr.question_sheet_parser import parse_question_sheet_text
 from app.services.students.matcher import compute_name_similarity
 
+TEST_TEACHER = {"username": "guru.uji", "full_name": "Guru Uji", "password": "rahasia123"}
+
+
+def login_test_teacher(client: TestClient) -> None:
+    """Mendaftarkan akun guru pertama pada database tes lalu login lewat cookie."""
+    res = client.post("/api/v1/auth/register", json=TEST_TEACHER)
+    assert res.status_code == 201, res.text
+
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
@@ -41,6 +49,7 @@ def client(tmp_path, monkeypatch):
     app = create_app()
     app.dependency_overrides[get_db] = override_get_db
     with TestClient(app) as test_client:
+        login_test_teacher(test_client)
         yield test_client
 
 

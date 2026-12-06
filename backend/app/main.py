@@ -1,14 +1,17 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.routes.auth import router as auth_router
 from app.api.routes.exams import router as exams_router
 from app.api.routes.students import router as students_router
 from app.api.routes.subjects import router as subjects_router
 from app.core.config import settings
 from app.core.database import Base, SessionLocal, engine, ensure_schema_columns
+from app.models.auth import Teacher  # noqa: F401  # daftarkan tabel teachers/teacher_sessions
 from app.services.students.seed_data import seed_roster_if_empty, seed_subjects_if_empty
+from app.services.teacher_auth import require_teacher
 
 
 @asynccontextmanager
@@ -41,9 +44,11 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    app.include_router(students_router, prefix=settings.api_prefix)
-    app.include_router(subjects_router, prefix=settings.api_prefix)
-    app.include_router(exams_router, prefix=settings.api_prefix)
+    app.include_router(auth_router, prefix=settings.api_prefix)
+    teacher_only = [Depends(require_teacher)]
+    app.include_router(students_router, prefix=settings.api_prefix, dependencies=teacher_only)
+    app.include_router(subjects_router, prefix=settings.api_prefix, dependencies=teacher_only)
+    app.include_router(exams_router, prefix=settings.api_prefix, dependencies=teacher_only)
 
     @app.get("/health")
     def health_check() -> dict[str, str]:

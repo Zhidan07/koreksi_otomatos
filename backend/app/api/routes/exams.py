@@ -222,6 +222,27 @@ async def _process_single_omr_image(
         else None
     )
 
+    # Mode ai_vision tidak punya jalur cadangan OMR: bila koreksi AI gagal, jangan pernah
+    # menyimpan lembar sebagai jawaban kosong bernilai 0 — hentikan dengan error 502 yang jelas.
+    if exam.grading_mode == "ai_vision" and ai_sheet_result is None:
+        if not settings.gemini_api_key:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=(
+                    "Koreksi AI (mode ai_vision) membutuhkan Gemini, tetapi GEMINI_API_KEY "
+                    "belum dikonfigurasi. Lembar tidak dinilai (bukan 0): atur API key Gemini "
+                    "di menu Pengaturan AI lalu unggah ulang lembar ini."
+                ),
+            )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                "Koreksi AI (mode ai_vision) gagal: layanan Gemini tidak merespons atau "
+                "mengembalikan hasil yang tidak valid (kuota, timeout, atau gangguan "
+                "jaringan). Lembar tidak dinilai (bukan 0): cek Status AI lalu unggah ulang."
+            ),
+        )
+
     omr_output = (
         read_omr_sheet(
             image_bgr=image_bgr,
