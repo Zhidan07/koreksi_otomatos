@@ -7,11 +7,22 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from app.core.config import settings
 
 
+def normalize_database_url(raw_url: str) -> str:
+    """Menyesuaikan skema postgres:// atau postgresql:// dari cloud ke driver psycopg v3."""
+    url = raw_url.strip()
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
+
+
 def _build_engine():
+    db_url = normalize_database_url(settings.database_url)
     connect_args = {}
-    if settings.database_url.startswith("sqlite"):
+    if db_url.startswith("sqlite"):
         connect_args = {"check_same_thread": False}
-    return create_engine(settings.database_url, connect_args=connect_args)
+    return create_engine(db_url, connect_args=connect_args, pool_pre_ping=True)
 
 
 engine = _build_engine()

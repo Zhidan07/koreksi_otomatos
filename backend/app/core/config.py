@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     storage_dir: Path = BASE_DIR / "storage"
     env_file_target: Path = WORKSPACE_DIR / ".env"
     cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
+    cors_origin_regex: str = r"^https://.*\.vercel\.app$"
     max_upload_mb: int = 20
     auto_seed_roster: bool = True
 
