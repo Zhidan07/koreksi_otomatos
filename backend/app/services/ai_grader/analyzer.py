@@ -1,6 +1,7 @@
 import base64
 import json
 import mimetypes
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -90,8 +91,10 @@ _SHARED_SYNC_IPV4_CLIENT: httpx.Client | None = None
 
 
 def _build_genai_client(timeout_sec: float = 110.0) -> genai.Client:
-    """Membuat client Gemini dengan transport IPv4 bersama agar bebas jeda DNS IPv6 di Windows."""
+    """Membuat client Gemini (memakai transport IPv4 khusus di Windows agar bebas jeda IPv6)."""
     global _SHARED_ASYNC_IPV4_CLIENT, _SHARED_SYNC_IPV4_CLIENT
+    if sys.platform != "win32":
+        return genai.Client(api_key=settings.gemini_api_key)
     try:
         if _SHARED_ASYNC_IPV4_CLIENT is None or _SHARED_ASYNC_IPV4_CLIENT.is_closed:
             _SHARED_ASYNC_IPV4_CLIENT = httpx.AsyncClient(

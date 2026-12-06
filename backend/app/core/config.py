@@ -1,3 +1,4 @@
+import os
 import re
 from pathlib import Path
 
@@ -5,6 +6,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 WORKSPACE_DIR = BASE_DIR.parent
+IS_SERVERLESS = bool(os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"))
+DEFAULT_STORAGE_DIR = Path("/tmp/koreksi_storage") if IS_SERVERLESS else (BASE_DIR / "storage")
 
 
 class Settings(BaseSettings):
@@ -14,8 +17,12 @@ class Settings(BaseSettings):
     app_version: str = "0.3.1"
     api_prefix: str = "/api/v1"
 
-    database_url: str = f"sqlite:///{(BASE_DIR / 'koreksi.db').as_posix()}"
-    storage_dir: Path = BASE_DIR / "storage"
+    database_url: str = (
+        "sqlite:////tmp/koreksi.db"
+        if IS_SERVERLESS
+        else f"sqlite:///{(BASE_DIR / 'koreksi.db').as_posix()}"
+    )
+    storage_dir: Path = DEFAULT_STORAGE_DIR
     env_file_target: Path = WORKSPACE_DIR / ".env"
     cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
     cors_origin_regex: str = r"^https://.*\.vercel\.app$"
@@ -90,5 +97,9 @@ def update_runtime_gemini_config(
 
     raw = _upsert_env_line(raw, "GEMINI_API_KEY", settings.gemini_api_key or "")
     raw = _upsert_env_line(raw, "GEMINI_MODEL", settings.gemini_model)
-    env_path.parent.mkdir(parents=True, exist_ok=True)
-    env_path.write_text(raw, encoding="utf-8")
+    try:
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        env_path.write_text(raw, encoding="utf-8")
+    except OSError:
+        # Pada lingkungan serverless read-only (mis. Vercel), simpan di memori instance aktif
+        pass
