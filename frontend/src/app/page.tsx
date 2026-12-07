@@ -183,6 +183,7 @@ export default function HomePage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
+  const [deletingSubmissionId, setDeletingSubmissionId] = useState<number | null>(null);
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
 
   // Form buat ujian
@@ -217,6 +218,16 @@ export default function HomePage() {
         (e.target_class ?? "").toLowerCase().includes(q),
     );
   }, [exams, searchExam]);
+
+  const duplicateStudentCounts = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const s of submissions) {
+      if (s.student_id !== null) {
+        counts.set(s.student_id, (counts.get(s.student_id) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [submissions]);
 
   const filteredSubmissions = useMemo(() => {
     const q = searchSubmission.trim().toLowerCase();
@@ -593,6 +604,31 @@ export default function HomePage() {
       setActiveTab("detail");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Gagal memuat detail jawaban.");
+    }
+  }
+
+  async function handleDeleteSubmission(sub: SubmissionSummary) {
+    if (!selectedExamId) return;
+    const confirmed = window.confirm(
+      `Hapus lembar jawaban "${sub.student_name}" (Nilai ${formatScore100(sub.percentage)})? Data koreksi untuk lembar ini akan dihapus permanen.`,
+    );
+    if (!confirmed) return;
+
+    setError(null);
+    setNotice(null);
+    setDeletingSubmissionId(sub.id);
+    try {
+      await api.deleteSubmission(sub.id);
+      if (activeSubmission?.id === sub.id) {
+        setActiveSubmission(null);
+        setActiveTab("overview");
+      }
+      await loadExamDetails(selectedExamId);
+      setNotice(`Lembar jawaban "${sub.student_name}" berhasil dihapus.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Gagal menghapus lembar jawaban.");
+    } finally {
+      setDeletingSubmissionId(null);
     }
   }
 
@@ -1771,12 +1807,17 @@ export default function HomePage() {
                                     <th className="py-2.5 pr-4">Nilai Akhir (0–100)</th>
                                     <th className="py-2.5 pr-4">B / S / K</th>
                                     <th className="py-2.5 pr-4">Status</th>
-                                    <th className="py-2.5 text-right">Studio</th>
+                                    <th className="py-2.5 text-right">Aksi</th>
                                   </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100">
                                   {filteredSubmissions.map((sub) => {
                                     const pred = getScorePredicate(sub.percentage);
+                                    const dupCount =
+                                      sub.student_id !== null
+                                        ? (duplicateStudentCounts.get(sub.student_id) ?? 0)
+                                        : 0;
+                                    const isDeleting = deletingSubmissionId === sub.id;
                                     return (
                                       <tr
                                         key={sub.id}
@@ -1784,7 +1825,7 @@ export default function HomePage() {
                                         className="cursor-pointer transition hover:bg-indigo-50/40"
                                       >
                                         <td className="py-3.5 pr-4">
-                                          <div className="flex items-center gap-1.5 font-bold text-slate-900">
+                                          <div className="flex flex-wrap items-center gap-1.5 font-bold text-slate-900">
                                             <span>{sub.student_name}</span>
                                             {sub.student_id ? (
                                               <span className="inline-flex items-center gap-0.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700">
@@ -1794,6 +1835,14 @@ export default function HomePage() {
                                             ) : (
                                               <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
                                                 Belum Taut DB
+                                              </span>
+                                            )}
+                                            {dupCount > 1 && (
+                                              <span
+                                                title={`Siswa ini memiliki ${dupCount} lembar jawaban pada ujian ini`}
+                                                className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-700"
+                                              >
+                                                Duplikat x{dupCount}
                                               </span>
                                             )}
                                           </div>
@@ -1863,17 +1912,32 @@ export default function HomePage() {
                                         </td>
 
                                         <td className="py-3.5 text-right">
-                                          <button
-                                            type="button"
-                                            onClick={(ev) => {
-                                              ev.stopPropagation();
-                                              void handleSelectSubmission(sub.id);
-                                            }}
-                                            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-600"
-                                          >
-                                            <Eye className="h-3.5 w-3.5" />
-                                            Periksa
-                                          </button>
+                                          <div className="inline-flex items-center justify-end gap-1.5">
+                                            <button
+                                              type="button"
+                                              onClick={(ev) => {
+                                                ev.stopPropagation();
+                                                void handleSelectSubmission(sub.id);
+                                              }}
+                                              className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-600"
+                                            >
+                                              <Eye className="h-3.5 w-3.5" />
+                                              Periksa
+                                            </button>
+                                            <button
+                                              type="button"
+                                              disabled={isDeleting}
+                                              title="Hapus lembar jawaban ini"
+                                              aria-label={`Hapus lembar jawaban ${sub.student_name}`}
+                                              onClick={(ev) => {
+                                                ev.stopPropagation();
+                                                void handleDeleteSubmission(sub);
+                                              }}
+                                              className="inline-flex items-center justify-center rounded-xl border border-slate-200 bg-white p-1.5 text-slate-400 transition hover:border-red-200 hover:bg-red-50 hover:text-red-600 disabled:opacity-50"
+                                            >
+                                              <Trash2 className="h-3.5 w-3.5" />
+                                            </button>
+                                          </div>
                                         </td>
                                       </tr>
                                     );

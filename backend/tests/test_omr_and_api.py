@@ -300,3 +300,62 @@ def test_ai_vision_failure_returns_502_instead_of_zero_score(client: TestClient)
     assert res_list.status_code == 200
     assert res_list.json() == []
 
+
+def test_delete_single_submission_keeps_siblings(client: TestClient):
+    """Menghapus satu lembar duplikat menghapus baris & overlay-nya tanpa siswa lain."""
+    res_exam = client.post(
+        "/api/v1/exams",
+        json={
+            "title": "Ujian Hapus Duplikat",
+            "subject": "Informatika",
+            "grading_mode": "omr_hybrid",
+            "total_questions": 2,
+            "choices_count": 5,
+            "correct_score": 1.0,
+            "wrong_score": 0.0,
+            "blank_score": 0.0,
+            "questions": [
+                {"number": 1, "answer_key": "A", "weight": 1.0},
+                {"number": 2, "answer_key": "B", "weight": 1.0},
+            ],
+        },
+    )
+    assert res_exam.status_code == 201
+    exam_id = res_exam.json()["id"]
+
+    sheet = render_ljk_template(
+        title="Ujian Hapus Duplikat",
+        total_questions=2,
+        choices_count=5,
+        sample_answers={1: "A", 2: "B"},
+    )
+    ok, encoded = cv2.imencode(".png", sheet)
+    assert ok
+
+    first = client.post(
+        f"/api/v1/exams/{exam_id}/submissions/omr",
+        data={"student_name": "Siswa Pertama"},
+        files={"file": ("ljk_1.png", encoded.tobytes(), "image/png")},
+    )
+    duplicate = client.post(
+        f"/api/v1/exams/{exam_id}/submissions/omr",
+        data={"student_name": "Siswa Duplikat"},
+        files={"file": ("ljk_2.png", encoded.tobytes(), "image/png")},
+    )
+    assert first.status_code == 201
+    assert duplicate.status_code == 201
+    first_id = first.json()["id"]
+    dup_id = duplicate.json()["id"]
+
+    assert client.get(f"/api/v1/submissions/{dup_id}/overlay").status_code == 200
+
+    res_del = client.delete(f"/api/v1/submissions/{dup_id}")
+    assert res_del.status_code == 204
+
+    assert client.get(f"/api/v1/submissions/{dup_id}").status_code == 404
+    assert client.delete(f"/api/v1/submissions/{dup_id}").status_code == 404
+    assert client.get(f"/api/v1/submissions/{dup_id}/overlay").status_code == 404
+
+    remaining = client.get(f"/api/v1/exams/{exam_id}/submissions").json()
+    assert [item["id"] for item in remaining] == [first_id]
+

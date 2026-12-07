@@ -368,6 +368,10 @@ export const api = {
     requestJson<StudentItem[]>(`${API_BASE_URL}/exams/${examId}/missing-students`),
   getSubmission: (submissionId: number) =>
     requestJson<SubmissionDetail>(`${API_BASE_URL}/submissions/${submissionId}`),
+  deleteSubmission: (submissionId: number) =>
+    requestJson<void>(`${API_BASE_URL}/submissions/${submissionId}`, {
+      method: "DELETE",
+    }),
   uploadBatchOmr: (
     examId: number,
     files: File[],

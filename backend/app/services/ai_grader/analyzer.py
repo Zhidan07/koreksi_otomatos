@@ -98,17 +98,33 @@ _FULL_SHEET_TIMEOUT_SEC = 110.0
 
 
 def _gemini_failure_reason(exc: BaseException) -> str:
-    """Menandai kegagalan Gemini karena kuota habis (HTTP 429) atau masalah lain."""
-    if isinstance(exc, genai_errors.APIError) and getattr(exc, "code", None) == 429:
+    """Mengklasifikasikan kegagalan Gemini: quota (429), overloaded (503/5xx), not_found, error."""
+    code = getattr(exc, "code", None) if isinstance(exc, genai_errors.APIError) else None
+    if code == 429:
         return "quota"
+    if code in {500, 502, 503, 504}:
+        return "overloaded"
+    if code == 404:
+        return "not_found"
+
     text = f"{type(exc).__name__} {exc}".lower()
     if "429" in text or "resource_exhausted" in text or "quota" in text:
         return "quota"
+    if (
+        "503" in text
+        or "service_unavailable" in text
+        or "high demand" in text
+        or "unavailable" in text
+        or "overloaded" in text
+    ):
+        return "overloaded"
+    if "404" in text or "not_found" in text or "no longer available" in text:
+        return "not_found"
     return "error"
 
 
 class GeminiUnavailableError(RuntimeError):
-    """Gemini tidak dapat dipakai: kuota habis, timeout, atau gangguan layanan."""
+    """Gemini tidak dapat dipakai: kuota habis, beban tinggi, timeout, atau gangguan layanan."""
 
     def __init__(self, message: str, reason: str) -> None:
         super().__init__(message)
@@ -116,10 +132,14 @@ class GeminiUnavailableError(RuntimeError):
 
 
 _FALLBACK_GEMINI_MODELS = (
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-4-argon",
 )
+
+# Cache singkat model yang baru saja terkena 429/404 agar batch tidak berulang kali membuang waktu.
+_MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
 
 
 async def _create_interaction(
@@ -127,12 +147,22 @@ async def _create_interaction(
     kwargs: dict[str, Any],
     timeout_sec: float,
 ) -> Any:
-    """Memanggil Interactions API dengan batas waktu & fallback otomatis saat kuota 429 habis."""
-    primary_model = str(kwargs.get("model") or "gemini-4-hydrogen")
-    candidates = [primary_model] + [m for m in _FALLBACK_GEMINI_MODELS if m != primary_model]
-    last_quota_exc: Exception | None = None
+    """Memanggil Interactions API dengan batas waktu, retry 503, & fallback multi-model."""
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    deadline = now + timeout_sec
 
-    for candidate_model in candidates:
+    primary_model = str(kwargs.get("model") or "gemini-4-hydrogen")
+    ordered = [primary_model] + [m for m in _FALLBACK_GEMINI_MODELS if m != primary_model]
+    ready_models = [m for m in ordered if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now]
+    candidates = ready_models if ready_models else ordered
+
+    last_exc: Exception | None = None
+    saw_quota = False
+    saw_overloaded = False
+    retryable_overloaded: list[str] = []
+
+    async def _try_model(candidate_model: str, attempt_timeout: float) -> Any:
         attempt_kwargs = dict(kwargs)
         attempt_kwargs["model"] = candidate_model
         gen_cfg = _thinking_config(candidate_model, "low")
@@ -140,28 +170,87 @@ async def _create_interaction(
             attempt_kwargs["generation_config"] = gen_cfg
         else:
             attempt_kwargs.pop("generation_config", None)
+        result = await asyncio.wait_for(
+            client.aio.interactions.create(**attempt_kwargs),
+            timeout=attempt_timeout,
+        )
+        _MODEL_COOLDOWN_UNTIL.pop(candidate_model, None)
+        kwargs["model"] = candidate_model
+        return result
+
+    for idx, candidate_model in enumerate(candidates):
+        remaining = deadline - loop.time()
+        if remaining <= 1.0:
+            break
+        has_more = idx < len(candidates) - 1
+        attempt_timeout = min(remaining, 45.0) if has_more else remaining
         try:
-            result = await asyncio.wait_for(
-                client.aio.interactions.create(**attempt_kwargs),
-                timeout=timeout_sec,
-            )
-            kwargs["model"] = candidate_model
-            return result
+            return await _try_model(candidate_model, attempt_timeout)
         except (asyncio.TimeoutError, TimeoutError) as exc:
+            last_exc = exc
+            saw_overloaded = True
+            if has_more:
+                retryable_overloaded.append(candidate_model)
+                continue
             raise GeminiUnavailableError(
                 f"Gemini tidak merespons dalam {timeout_sec:.0f} detik (timeout).",
                 reason="timeout",
             ) from exc
         except Exception as exc:
-            if _gemini_failure_reason(exc) == "quota":
-                last_quota_exc = exc
+            reason = _gemini_failure_reason(exc)
+            if reason == "quota":
+                saw_quota = True
+                last_exc = exc
+                _MODEL_COOLDOWN_UNTIL[candidate_model] = loop.time() + 120.0
+                continue
+            if reason == "not_found":
+                last_exc = exc
+                _MODEL_COOLDOWN_UNTIL[candidate_model] = loop.time() + 600.0
+                continue
+            if reason == "overloaded":
+                saw_overloaded = True
+                last_exc = exc
+                retryable_overloaded.append(candidate_model)
+                await asyncio.sleep(1.0)
                 continue
             raise
 
+    # Putaran ulang singkat untuk model yang sempat terkena lonjakan beban sementara (503)
+    for candidate_model in retryable_overloaded[:2]:
+        remaining = deadline - loop.time()
+        if remaining <= 3.0:
+            break
+        await asyncio.sleep(min(2.0, max(0.5, remaining * 0.1)))
+        remaining = deadline - loop.time()
+        if remaining <= 2.0:
+            break
+        try:
+            return await _try_model(candidate_model, min(remaining, 45.0))
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            last_exc = exc
+            saw_overloaded = True
+        except Exception as exc:
+            if _gemini_failure_reason(exc) in {"quota", "overloaded", "not_found"}:
+                last_exc = exc
+                continue
+            raise
+
+    if saw_overloaded:
+        raise GeminiUnavailableError(
+            "Server Gemini API sedang mengalami lonjakan beban (HTTP 503 High Demand) pada semua "
+            "model aktif. Tunggu 10–30 detik lalu klik Koreksi Ulang AI.",
+            reason="overloaded",
+        ) from last_exc
+    if saw_quota:
+        raise GeminiUnavailableError(
+            "Kuota harian semua model Gemini sementara habis (HTTP 429). "
+            "Coba lagi nanti atau ganti API key.",
+            reason="quota",
+        ) from last_exc
     raise GeminiUnavailableError(
-        "Kuota harian semua model Gemini sementara habis (HTTP 429). Coba lagi nanti.",
-        reason="quota",
-    ) from last_quota_exc
+        "Layanan Gemini sementara tidak tersedia untuk semua model.",
+        reason="error",
+    ) from last_exc
 
 
 # 429 langsung dilempar tanpa retry panjang, agar fallback lokal / error 502 cepat tercapai.
@@ -562,6 +651,7 @@ async def analyze_submission_with_ai(exam: Exam, submission: Submission) -> dict
         if isinstance(exc, GeminiUnavailableError):
             cause = {
                 "quota": "kuota Gemini habis",
+                "overloaded": "server Gemini sedang sibuk (503)",
                 "timeout": "Gemini timeout",
             }.get(exc.reason, "Gemini gagal")
             fallback["fallback_reason"] = f"{cause}, memakai diagnostik lokal."
@@ -598,6 +688,7 @@ async def grade_full_sheet_with_ai(
     exam: Exam,
     answer_image_bgr: np.ndarray | list[np.ndarray],
     roster_names: list[str] | None = None,
+    raise_on_error: bool = False,
 ) -> tuple[ExtractedHeaderIdentity, dict[int, DetectedAnswer], dict[str, Any]] | None:
     """Mengoreksi seluruh lembar jawaban (1/banyak halaman: PG + Istilah + Esai) via Gemini 4."""
     if not settings.gemini_api_key:
@@ -702,9 +793,23 @@ async def grade_full_sheet_with_ai(
         interaction = await _create_interaction(client, kwargs, _FULL_SHEET_TIMEOUT_SEC)
         model_name = str(kwargs.get("model") or model_name)
         if not interaction.output_text:
+            if raise_on_error:
+                raise GeminiUnavailableError(
+                    "Gemini mengembalikan respons kosong untuk lembar jawaban ini.",
+                    reason="error",
+                )
             return None
         parsed = AIFullSheetGradeSchema.model_validate_json(interaction.output_text)
-    except Exception:
+    except GeminiUnavailableError:
+        if raise_on_error:
+            raise
+        return None
+    except Exception as exc:
+        if raise_on_error:
+            raise GeminiUnavailableError(
+                f"Gagal memproses respons Gemini API ({type(exc).__name__}): {str(exc)[:180]}",
+                reason="error",
+            ) from exc
         return None
 
     identity = ExtractedHeaderIdentity(

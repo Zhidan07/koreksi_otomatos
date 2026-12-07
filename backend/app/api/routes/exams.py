@@ -240,11 +240,22 @@ async def _process_single_omr_image(
     )
     all_pages_bgr = [image_bgr, *(extra_pages_bgr or [])]
 
-    ai_sheet_result = (
-        await grade_full_sheet_with_ai(exam, all_pages_bgr, roster_names=roster_names)
-        if use_ai_vision
-        else None
-    )
+    try:
+        ai_sheet_result = (
+            await grade_full_sheet_with_ai(
+                exam,
+                all_pages_bgr,
+                roster_names=roster_names,
+                raise_on_error=(exam.grading_mode == "ai_vision"),
+            )
+            if use_ai_vision
+            else None
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Koreksi AI (mode ai_vision) gagal: {exc}",
+        ) from exc
 
     # Mode ai_vision tidak punya jalur cadangan OMR: bila koreksi AI gagal, jangan pernah
     # menyimpan lembar sebagai jawaban kosong bernilai 0 — hentikan dengan error 502 yang jelas.
@@ -643,6 +654,14 @@ def update_exam_questions(
     return exam
 
 
+def _unlink_paths(file_paths: list[str]) -> None:
+    for raw_path in file_paths:
+        try:
+            Path(raw_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 @router.delete("/exams/{exam_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_exam(exam_id: int, db: DbSession) -> Response:
     """Menghapus paket ujian beserta seluruh soal, hasil koreksi, dan berkas terkait."""
@@ -659,12 +678,7 @@ def delete_exam(exam_id: int, db: DbSession) -> Response:
 
     db.delete(exam)
     db.commit()
-
-    for raw_path in file_paths:
-        try:
-            Path(raw_path).unlink(missing_ok=True)
-        except OSError:
-            pass
+    _unlink_paths(file_paths)
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -1016,6 +1030,23 @@ def get_submission_overlay(submission_id: int, db: DbSession) -> FileResponse:
     return FileResponse(submission.overlay_file_path, media_type="image/png")
 
 
+@router.delete("/submissions/{submission_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_submission(submission_id: int, db: DbSession) -> Response:
+    """Menghapus satu lembar jawaban siswa beserta rincian hasil dan berkas gambarnya."""
+    submission = _get_submission_or_404(db, submission_id)
+    file_paths: list[str] = []
+    if submission.original_file_path:
+        file_paths.append(submission.original_file_path)
+    if submission.overlay_file_path:
+        file_paths.append(submission.overlay_file_path)
+
+    db.delete(submission)
+    db.commit()
+    _unlink_paths(file_paths)
+
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.patch("/submissions/{submission_id}/review", response_model=SubmissionDetail)
 def review_submission(
     submission_id: int,
@@ -1326,11 +1357,18 @@ async def regrade_submission_with_ai(
 
     roster = _roster_for_exam(db, exam)
     roster_names = format_roster_for_ai(roster, preferred_class=exam.target_class)
-    ai_res = await grade_full_sheet_with_ai(
-        exam=exam,
-        answer_image_bgr=image_bgr,
-        roster_names=roster_names,
-    )
+    try:
+        ai_res = await grade_full_sheet_with_ai(
+            exam=exam,
+            answer_image_bgr=image_bgr,
+            roster_names=roster_names,
+            raise_on_error=True,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc) or "Gagal memperoleh respons koreksi dari Gemini API.",
+        ) from exc
     if ai_res is None:
         raise HTTPException(
             status_code=502,
