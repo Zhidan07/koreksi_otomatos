@@ -359,3 +359,37 @@ def test_delete_single_submission_keeps_siblings(client: TestClient):
     remaining = client.get(f"/api/v1/exams/{exam_id}/submissions").json()
     assert [item["id"] for item in remaining] == [first_id]
 
+
+def test_merge_pg_with_table_omr_cross_checks_disagreements():
+    """Pembacaan LJK tabel + AI Vision harus saling melengkapi dan menandai bila berbeda."""
+    from app.api.routes.exams import _merge_pg_with_omr
+    from app.services.omr.processor import OMRReadOutput
+    from app.services.scoring.objective import DetectedAnswer
+
+    ai_map = {
+        1: DetectedAnswer(1, "A", 0.90, False, None),
+        2: DetectedAnswer(2, None, 0.85, False, None),  # AI terlewat silang tipis
+        3: DetectedAnswer(3, "E", 0.88, False, None),  # Beda pendapat dgn OMR tabel
+        4: DetectedAnswer(4, "D", 0.82, False, None),  # OMR yakin kosong -> perlu cek
+    }
+    omr_out = OMRReadOutput(
+        detected_answers={
+            1: DetectedAnswer(1, "A", 0.99, False, None),
+            2: DetectedAnswer(2, "B", 0.99, False, None),
+            3: DetectedAnswer(3, "D", 0.99, False, None),
+            4: DetectedAnswer(4, None, 0.92, False, None),
+        },
+        warped_color=np.zeros((10, 10, 3), dtype=np.uint8),
+        layout=None,
+        aligned_with_markers=False,
+        variant="table",
+    )
+
+    merged = _merge_pg_with_omr(ai_map, omr_out)
+    assert merged[1].detected_answer == "A"
+    assert merged[1].needs_review is False
+    assert merged[2].detected_answer == "B"
+    assert merged[3].detected_answer == "D"
+    assert merged[3].needs_review is True
+    assert merged[4].needs_review is True
+

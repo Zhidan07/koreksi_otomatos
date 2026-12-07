@@ -26,6 +26,7 @@ from app.schemas.exam import (
     SubmissionSummary,
 )
 from app.services.ai_grader.analyzer import (
+    _split_tall_stitched_pages,
     analyze_submission_with_ai,
     build_local_diagnostic,
     extract_identity_from_header_image,
@@ -39,7 +40,7 @@ from app.services.omr.batch_helper import (
     stitch_pages_vertically,
 )
 from app.services.omr.layout import CHOICE_LETTERS, render_ljk_template
-from app.services.omr.processor import read_answer_sheet, render_grading_overlay
+from app.services.omr.processor import OMRReadOutput, read_answer_sheet, render_grading_overlay
 from app.services.omr.question_sheet_parser import parse_question_sheet_text
 from app.services.scoring.objective import (
     DetectedAnswer,
@@ -205,6 +206,102 @@ def _persist_submission(
     return submission
 
 
+def _merge_pg_with_omr(
+    ai_map: dict[int, DetectedAnswer],
+    omr_output: OMRReadOutput | None,
+) -> dict[int, DetectedAnswer]:
+    """Menggabungkan hasil AI Vision dan pembacaan OMR/Tabel PG secara aman & saling cek."""
+    if omr_output is None:
+        return ai_map
+
+    merged = dict(ai_map)
+    if omr_output.aligned_with_markers:
+        for q_num, omr_det in omr_output.detected_answers.items():
+            if omr_det.detected_answer is not None and not omr_det.needs_review:
+                merged[q_num] = omr_det
+        return merged
+
+    if omr_output.variant != "table":
+        return merged
+
+    for q_num, omr_det in omr_output.detected_answers.items():
+        ai_det = merged.get(q_num)
+        if ai_det is None:
+            merged[q_num] = omr_det
+            continue
+
+        ai_ans = ai_det.detected_answer
+        omr_ans = omr_det.detected_answer
+        omr_confident = (
+            omr_ans not in (None, "MULTIPLE") and not omr_det.needs_review
+        )
+
+        # Sepakat antara AI dan OMR Tabel -> tingkatkan keyakinan & pastikan tidak ragu
+        if ai_ans == omr_ans:
+            if ai_ans is not None:
+                merged[q_num] = DetectedAnswer(
+                    question_number=q_num,
+                    detected_answer=ai_ans,
+                    confidence=round(max(ai_det.confidence, omr_det.confidence), 4),
+                    needs_review=False,
+                    notes=ai_det.notes,
+                )
+            continue
+
+        # AI gagal melihat silang tipis (None), tetapi OMR Tabel yakin melihat tanda
+        if ai_ans is None and omr_ans not in (None, "MULTIPLE"):
+            if omr_confident:
+                merged[q_num] = DetectedAnswer(
+                    question_number=q_num,
+                    detected_answer=omr_ans,
+                    confidence=omr_det.confidence,
+                    needs_review=omr_det.confidence < 0.90,
+                    notes="Terbaca OMR Tabel (tanda silang tipis pada scan).",
+                )
+            elif omr_det.confidence >= 0.70:
+                merged[q_num] = DetectedAnswer(
+                    question_number=q_num,
+                    detected_answer=omr_ans,
+                    confidence=omr_det.confidence,
+                    needs_review=True,
+                    notes="Kemungkinan pilihan terbaca OMR Tabel; mohon cek manual.",
+                )
+            continue
+
+        # OMR Tabel yakin sel ini kosong, sementara AI membaca suatu huruf -> tandai perlu cek
+        if omr_ans is None and not omr_det.needs_review and ai_ans is not None:
+            merged[q_num] = DetectedAnswer(
+                question_number=q_num,
+                detected_answer=ai_ans,
+                confidence=min(ai_det.confidence, 0.70),
+                needs_review=True,
+                notes=f"AI membaca {ai_ans}, namun kotak pada OMR Tabel tampak kosong — mohon cek.",
+            )
+            continue
+
+        # Keduanya membaca huruf berbeda -> utamakan OMR jika sangat yakin, tetap tandai Perlu Cek
+        if omr_confident and ai_ans is not None:
+            merged[q_num] = DetectedAnswer(
+                question_number=q_num,
+                detected_answer=omr_ans,
+                confidence=round(min(omr_det.confidence, 0.72), 4),
+                needs_review=True,
+                notes=(
+                    f"Perbedaan baca: OMR Tabel ({omr_ans}) vs AI ({ai_ans}) — mohon verifikasi."
+                ),
+            )
+        elif ai_ans is not None and omr_ans not in (None, "MULTIPLE"):
+            merged[q_num] = DetectedAnswer(
+                question_number=q_num,
+                detected_answer=ai_ans,
+                confidence=round(min(ai_det.confidence, 0.74), 4),
+                needs_review=True,
+                notes=f"AI membaca {ai_ans}, OMR Tabel ragu ({omr_ans}) — mohon verifikasi.",
+            )
+
+    return merged
+
+
 async def _process_single_omr_image(
     db: Session,
     exam: Exam,
@@ -239,6 +336,11 @@ async def _process_single_omr_image(
         (has_non_mc or not has_reliable_answers) and bool(settings.gemini_api_key)
     )
     all_pages_bgr = [image_bgr, *(extra_pages_bgr or [])]
+    pg_zoom_crops = (
+        [omr_output.table_crop_bgr]
+        if omr_output is not None and omr_output.table_crop_bgr is not None
+        else None
+    )
 
     try:
         ai_sheet_result = (
@@ -247,6 +349,7 @@ async def _process_single_omr_image(
                 all_pages_bgr,
                 roster_names=roster_names,
                 raise_on_error=(exam.grading_mode == "ai_vision"),
+                pg_zoom_crops=pg_zoom_crops,
             )
             if use_ai_vision
             else None
@@ -279,12 +382,8 @@ async def _process_single_omr_image(
         )
 
     if ai_sheet_result is not None:
-        ai_identity, detected_answers_map, ai_diag = ai_sheet_result
-        # Utamakan presisi OMR bila grid lembar jawaban benar-benar terbaca
-        if omr_output is not None and has_reliable_answers:
-            for q_num, omr_det in omr_output.detected_answers.items():
-                if omr_det.detected_answer is not None and not omr_det.needs_review:
-                    detected_answers_map[q_num] = omr_det
+        ai_identity, raw_ai_map, ai_diag = ai_sheet_result
+        detected_answers_map = _merge_pg_with_omr(raw_ai_map, omr_output)
     elif omr_output is not None:
         ai_identity = None
         detected_answers_map = omr_output.detected_answers
@@ -1355,14 +1454,31 @@ async def regrade_submission_with_ai(
     if image_bgr is None:
         raise HTTPException(status_code=400, detail="Gagal membaca gambar lembar jawaban.")
 
+    pages_for_regrade = _split_tall_stitched_pages(image_bgr)
+    omr_output = (
+        read_answer_sheet(
+            image_bgr=pages_for_regrade[0],
+            total_questions=_omr_mc_count(exam),
+            choices_count=exam.choices_count,
+        )
+        if _omr_mc_count(exam) > 0 and exam.grading_mode != "ai_vision" and pages_for_regrade
+        else None
+    )
+    pg_zoom_crops = (
+        [omr_output.table_crop_bgr]
+        if omr_output is not None and omr_output.table_crop_bgr is not None
+        else None
+    )
+
     roster = _roster_for_exam(db, exam)
     roster_names = format_roster_for_ai(roster, preferred_class=exam.target_class)
     try:
         ai_res = await grade_full_sheet_with_ai(
             exam=exam,
-            answer_image_bgr=image_bgr,
+            answer_image_bgr=pages_for_regrade,
             roster_names=roster_names,
             raise_on_error=True,
+            pg_zoom_crops=pg_zoom_crops,
         )
     except Exception as exc:
         raise HTTPException(
@@ -1375,7 +1491,8 @@ async def regrade_submission_with_ai(
             detail="Gagal memperoleh respons koreksi dari Gemini API. Coba beberapa saat lagi.",
         )
 
-    ai_identity, detected_map, ai_diag = ai_res
+    ai_identity, raw_ai_map, ai_diag = ai_res
+    detected_map = _merge_pg_with_omr(raw_ai_map, omr_output)
     if submission.student_id is None and (
         ai_identity.student_name or ai_identity.student_identifier
     ):
@@ -1434,6 +1551,24 @@ async def regrade_submission_with_ai(
                 notes=item.notes,
             )
         )
+
+    if (
+        submission.overlay_file_path
+        and omr_output is not None
+        and (omr_output.aligned_with_markers or omr_output.variant == "table")
+    ):
+        overlay_img = render_grading_overlay(
+            warped_bgr=omr_output.warped_color,
+            layout=omr_output.layout,
+            scored_items=report.items,
+            total_score=report.total_score,
+            max_score=report.max_score,
+            percentage=report.percentage,
+            regions=omr_output.regions,
+        )
+        if len(pages_for_regrade) > 1:
+            overlay_img = stitch_pages_vertically([overlay_img, *pages_for_regrade[1:]])
+        cv2.imwrite(submission.overlay_file_path, overlay_img)
 
     db.commit()
     db.refresh(submission)

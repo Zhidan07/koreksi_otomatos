@@ -26,6 +26,7 @@ class OMRReadOutput:
     regions: dict[int, list[TableCellRegion]] | None = None
     variant: str = "bubbles"
     header_box: tuple[int, int, int, int] | None = None
+    table_crop_bgr: np.ndarray | None = None
 
 
 def _order_quad_points(points: np.ndarray) -> np.ndarray:
@@ -258,6 +259,7 @@ def read_answer_sheet(
         regions=table_read.regions,
         variant="table",
         header_box=table_read.header_box,
+        table_crop_bgr=table_read.table_crop_bgr,
     )
 
 

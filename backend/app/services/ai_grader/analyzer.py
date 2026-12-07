@@ -689,6 +689,7 @@ async def grade_full_sheet_with_ai(
     answer_image_bgr: np.ndarray | list[np.ndarray],
     roster_names: list[str] | None = None,
     raise_on_error: bool = False,
+    pg_zoom_crops: list[np.ndarray] | None = None,
 ) -> tuple[ExtractedHeaderIdentity, dict[int, DetectedAnswer], dict[str, Any]] | None:
     """Mengoreksi seluruh lembar jawaban (1/banyak halaman: PG + Istilah + Esai) via Gemini 4."""
     if not settings.gemini_api_key:
@@ -706,6 +707,23 @@ async def grade_full_sheet_with_ai(
             b64_pages.append(encoded_page)
     if not b64_pages:
         return None
+
+    # Siapkan potongan resolusi tinggi khusus area tabel Pilihan Ganda agar tanda silang (X)
+    # tipis atau pudar tetap terlihat jelas oleh AI Vision.
+    zoom_sources: list[np.ndarray] = []
+    if pg_zoom_crops:
+        zoom_sources = [crop for crop in pg_zoom_crops if crop is not None and crop.size > 0]
+    elif exam.mc_count > 0 and raw_pages:
+        p1 = raw_pages[0]
+        ph = p1.shape[0]
+        if ph > 100:
+            zoom_sources = [p1[: max(1, int(ph * 0.70)), :]]
+
+    b64_pg_zooms: list[str] = []
+    for crop_img in zoom_sources[:2]:
+        enc_zoom = _encode_bgr_as_jpeg_b64(crop_img, max_dim=2100, quality=90)
+        if enc_zoom:
+            b64_pg_zooms.append(enc_zoom)
 
     q_specs = []
     for q in sorted(exam.questions, key=lambda item: item.number):
@@ -752,8 +770,10 @@ async def grade_full_sheet_with_ai(
         "(Esai), serta bisa menjawab secara ACAK/tidak urut (misal no 2 dulu baru no 1).\n"
         "   - Cocokkan nomor bagian yang ditulis siswa DAN isi jawaban terhadap 'no_bagian' "
         "serta 'pokok_soal', lalu simpan hasilnya pada 'question_number' sesuai 'no_global'!\n"
-        "   - Untuk 'multiple_choice': konversi opsi (A-E atau أ=A, ب=B, ج=C, د=D, هـ=E) "
-        "ke huruf A-E pada transcribed_answer.\n"
+        "   - Untuk 'multiple_choice': periksa dengan teliti gambar ZOOM area Pilihan Ganda "
+        "(terutama coretan silang X tipis, centang ✓, atau lingkar di atas huruf A–E; "
+        "jangan anggap kosong bila ada goresan pulpen tipis pada salah satu huruf). "
+        "Konversi opsi (A-E atau أ=A, ب=B, ج=C, د=D, هـ=E) ke huruf A-E pada transcribed_answer.\n"
         "   - Untuk 'short_answer' & 'essay': salin inti tulisan siswa ke transcribed_answer, "
         "dan nilai berdasarkan 'pokok_soal' serta 'kunci_atau_rubrik' dengan verdict: "
         "BENAR, SEBAGIAN, SALAH, atau KOSONG.\n"
@@ -774,6 +794,17 @@ async def grade_full_sheet_with_ai(
             }
         )
         blocks.append({"type": "image", "data": b64_sheet, "mime_type": "image/jpeg"})
+    for z_idx, b64_zoom in enumerate(b64_pg_zooms, start=1):
+        blocks.append(
+            {
+                "type": "text",
+                "text": (
+                    f"Lampiran Zoom Resolusi Tinggi Area Tabel Pilihan Ganda #{z_idx} "
+                    "(gunakan gambar ini untuk membaca tanda silang/pilihan PG dengan presisi):"
+                ),
+            }
+        )
+        blocks.append({"type": "image", "data": b64_zoom, "mime_type": "image/jpeg"})
 
     try:
         model_name = _normalize_gemini_model(settings.gemini_model)

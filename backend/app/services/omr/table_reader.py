@@ -16,10 +16,10 @@ import numpy as np
 
 from app.services.scoring.objective import DetectedAnswer
 
-_ROW_PROFILE_THRESHOLD = 0.35
+_ROW_PROFILE_THRESHOLDS = (0.35, 0.25, 0.19)
 _MAX_SKEW_DEG = 8.0
-_LETTER_MID_MIN = 0.30
-_LETTER_OUTER_RATIO = 1.6
+_LETTER_MID_MIN = 0.25
+_LETTER_OUTER_RATIO = 1.28
 _LETTER_MIN_SEPARATION = 18
 
 # Bagian dalam sel yang diukur: tepi sel dibuang karena garis tabel, coretan panjang
@@ -38,7 +38,7 @@ _MARK_EXCESS_MIN = 0.022
 _MARK_EXCESS_SOFT = 0.014
 _SECOND_MARK_MIN = 0.040
 _MULTIPLE_MARGIN = 0.008
-_BASELINE_PERCENTILE = 10
+_BASELINE_PERCENTILE = 15
 
 
 @dataclass(frozen=True)
@@ -63,6 +63,7 @@ class TableSheetRead:
     rows_found: int
     cols_found: int
     header_box: tuple[int, int, int, int] | None = None
+    table_crop_bgr: np.ndarray | None = None
 
 
 def _ink_mask(gray: np.ndarray) -> np.ndarray:
@@ -237,13 +238,22 @@ def _find_row_rules(ink: np.ndarray) -> list[float]:
         return []
 
     # Dilasi vertikal kecil membuat garis yang sedikit miring tetap terdeteksi
-    # sebagai satu puncak profil.
+    # sebagai satu puncak profil. Coba ambang bertingkat agar garis tabel tipis
+    # pada hasil scan CamScanner tetap terbaca utuh semua barisnya.
     band = cv2.dilate(ink[:height, x0:x1], np.ones((3, 1), dtype=np.uint8))
     profile = band.sum(axis=1) / 255.0
     span = float(x1 - x0)
-    candidates = np.where(profile > span * _ROW_PROFILE_THRESHOLD)[0]
-    centers = _cluster_positions(candidates, max_gap=2)
-    return _longest_regular_run(centers)
+
+    best_run: list[float] = []
+    for threshold in _ROW_PROFILE_THRESHOLDS:
+        candidates = np.where(profile > span * threshold)[0]
+        centers = _cluster_positions(candidates, max_gap=2)
+        run = _longest_regular_run(centers)
+        if len(run) > len(best_run):
+            best_run = run
+        if len(best_run) >= 26:
+            break
+    return best_run
 
 
 def _column_centers(ink: np.ndarray, row_bounds: list[tuple[float, float]]) -> list[float]:
@@ -293,7 +303,8 @@ def _column_centers(ink: np.ndarray, row_bounds: list[tuple[float, float]]) -> l
             continue
         if value < mid_smooth[x - 1] or value < mid_smooth[x + 1]:
             continue
-        # Garis tabel juga bertinta di pita atas/bawah; huruf cetak tidak.
+        # Garis vertikal tabel juga bertinta hampir penuh di pita atas/bawah sel;
+        # huruf cetak jauh lebih pekat di pita tengah dibanding pita atas/bawah.
         if value <= outer_smooth[x] * _LETTER_OUTER_RATIO:
             continue
         if centers and x - centers[-1] <= _LETTER_MIN_SEPARATION:
@@ -321,7 +332,8 @@ def _split_blocks(columns: list[float]) -> list[list[float]]:
     if len(columns) < 2:
         return []
     gaps = np.diff(columns)
-    pitch = float(np.median(gaps))
+    normal_gaps = [float(g) for g in gaps if 25.0 <= g <= 140.0]
+    pitch = float(np.median(normal_gaps)) if normal_gaps else float(np.median(gaps))
     if pitch <= 0:
         return []
     blocks: list[list[float]] = [[columns[0]]]
@@ -330,7 +342,22 @@ def _split_blocks(columns: list[float]) -> list[list[float]]:
             blocks.append([columns[index + 1]])
         else:
             blocks[-1].append(columns[index + 1])
-    return [block for block in blocks if len(block) >= 2]
+
+    # Pulihkan 1 kolom yang terlewat (jarak ~2x pitch) dalam blok akibat coretan rapat
+    repaired_blocks: list[list[float]] = []
+    for block in blocks:
+        if len(block) < 2:
+            continue
+        b_gaps = [g for g in np.diff(block) if g < pitch * 1.45]
+        b_pitch = float(np.median(b_gaps)) if b_gaps else pitch
+        fixed = [block[0]]
+        for col_x in block[1:]:
+            step = col_x - fixed[-1]
+            if b_pitch * 1.65 <= step <= b_pitch * 2.45:
+                fixed.append((fixed[-1] + col_x) / 2.0)
+            fixed.append(col_x)
+        repaired_blocks.append(fixed)
+    return [block for block in repaired_blocks if len(block) >= 2]
 
 
 def _cell_ink_ratio(
@@ -362,10 +389,10 @@ def _column_baselines(values: np.ndarray) -> np.ndarray:
     baselines = np.percentile(values, _BASELINE_PERCENTILE, axis=0)
     if baselines.size > 1:
         reference = float(np.median(baselines))
-        # Kolom yang seluruh barisnya bertanda tidak punya acuan kosong; pakai acuan
-        # kolom lain agar jawaban yang benar-benar terisi tidak dianggap kosong.
+        # Hanya koreksi jika seluruh baris pada satu kolom bertinta tebal tidak wajar
+        # (>1.75x median), bukan karena huruf cetak tertentu (mis. 'D') sedikit lebih lebar.
         for index, baseline in enumerate(baselines):
-            if reference > 1e-4 and baseline > reference * 1.18:
+            if reference > 1e-4 and baseline > reference * 1.75:
                 baselines[index] = reference
     return baselines
 
@@ -477,6 +504,10 @@ def read_table_sheet(
         return None
 
     table_top = int(round(row_rules[0]))
+    table_bottom = int(round(row_rules[-1]))
+    crop_top = max(0, table_top - 48)
+    crop_bottom = min(deskewed.shape[0], table_bottom + 24)
+    table_crop = deskewed[crop_top:crop_bottom, :].copy()
 
     # Baris pertama di dalam tabel adalah judul kolom ("NO | JAWABAN").
     row_bounds = list(zip(row_rules[:-1], row_rules[1:], strict=False))[1:]
@@ -500,6 +531,17 @@ def read_table_sheet(
         centers, pitch = _fit_uniform_grid(block)
         if pitch < 20.0:
             continue
+
+        # Jika hanya blok sebelah kanan terdeteksi (mis. x_mid > 52% lebar kertas pada LJK 2 blok),
+        # hindari memetakan blok kanan ke nomor 1..25!
+        block_mid_x = (centers[0] + centers[-1]) / 2.0
+        effective_block_index = block_index
+        if (
+            len(blocks) == 1
+            and total_questions > rows_per_block
+            and block_mid_x > deskewed.shape[1] * 0.52
+        ):
+            effective_block_index = 1
 
         bounds: list[tuple[float, float]] = []
         for index, center in enumerate(centers):
@@ -530,7 +572,7 @@ def read_table_sheet(
 
         block_has_answer = False
         for row_index, (y0, y1) in enumerate(row_bounds):
-            question_number = block_index * rows_per_block + row_index + 1
+            question_number = effective_block_index * rows_per_block + row_index + 1
             if question_number > total_questions:
                 break
 
@@ -584,6 +626,7 @@ def read_table_sheet(
         rows_found=rows_per_block,
         cols_found=len(blocks[0]) - 1,
         header_box=(0, table_top, 0, deskewed.shape[1]),
+        table_crop_bgr=table_crop,
     )
 
 

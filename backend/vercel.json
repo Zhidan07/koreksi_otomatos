@@ -1,4 +1,9 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "fluid": true
+  "fluid": true,
+  "functions": {
+    "app/main.py": {
+      "excludeFiles": "{tests/**,storage/**,*.db,Dockerfile,.dockerignore}"
+    }
+  }
 }
