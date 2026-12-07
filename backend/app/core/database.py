@@ -43,6 +43,9 @@ def ensure_schema_columns(target_engine: Engine) -> None:
     """Menambahkan kolom baru secara aman pada database yang sudah ada (SQLite/PostgreSQL)."""
     inspector = inspect(target_engine)
     migrations = {
+        "teachers": {
+            "recovery_code_hash": "VARCHAR(255)",
+        },
         "exams": {
             "teacher_id": "INTEGER",
             "target_class": "VARCHAR(80)",

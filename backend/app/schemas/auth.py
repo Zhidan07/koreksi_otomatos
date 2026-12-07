@@ -45,8 +45,37 @@ class TeacherOut(BaseModel):
     id: int
     username: str
     full_name: str
+    has_recovery_code: bool = False
     created_at: datetime
     last_login_at: datetime | None = None
+
+
+class TeacherWithRecoveryOut(TeacherOut):
+    recovery_code: str
+
+
+class RecoveryCodeOut(BaseModel):
+    recovery_code: str
+
+
+class TeacherForgotPassword(BaseModel):
+    username: str = Field(..., min_length=1, max_length=80)
+    recovery_code: str = Field(..., min_length=6, max_length=64)
+    new_password: str = Field(..., min_length=MIN_PASSWORD_LENGTH, max_length=200)
+
+    @field_validator("username")
+    @classmethod
+    def clean_username(cls, value: str) -> str:
+        return normalize_username(value)
+
+
+class TeacherChangePassword(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=200)
+    new_password: str = Field(..., min_length=MIN_PASSWORD_LENGTH, max_length=200)
+
+
+class TeacherRegenerateRecovery(BaseModel):
+    password: str = Field(..., min_length=1, max_length=200)
 
 
 class AuthStatus(BaseModel):

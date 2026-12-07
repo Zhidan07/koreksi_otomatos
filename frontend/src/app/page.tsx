@@ -35,6 +35,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { AccountSecurityModal } from "@/components/AccountSecurityModal";
 import { AiSettingsModal } from "@/components/AiSettingsModal";
 import { AnswerKeyEditorModal } from "@/components/AnswerKeyEditorModal";
 import { StudentDatabaseModal } from "@/components/StudentDatabaseModal";
@@ -174,6 +175,7 @@ export default function HomePage() {
   const [showSubjectModal, setShowSubjectModal] = useState(false);
   const [showAnswerKeyModal, setShowAnswerKeyModal] = useState(false);
   const [showAiSettingsModal, setShowAiSettingsModal] = useState(false);
+  const [showAccountModal, setShowAccountModal] = useState(false);
   const [showInlineNewSubject, setShowInlineNewSubject] = useState(false);
   const [inlineNewSubjectName, setInlineNewSubjectName] = useState("");
 
@@ -871,12 +873,14 @@ export default function HomePage() {
             <>
               <div className="h-px w-10 bg-slate-800" />
 
-              <div
-                title={`${teacher.full_name} (@${teacher.username})`}
-                className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-slate-800 to-slate-900 text-xs font-bold text-emerald-300 ring-1 ring-slate-700"
+              <button
+                type="button"
+                onClick={() => setShowAccountModal(true)}
+                title={`Pengaturan Keamanan & Password (${teacher.full_name} • @${teacher.username})`}
+                className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-slate-800 to-slate-900 text-xs font-bold text-emerald-300 ring-1 ring-slate-700 transition hover:ring-indigo-400"
               >
                 {teacherInitials}
-              </div>
+              </button>
 
               <button
                 type="button"
@@ -1037,15 +1041,22 @@ export default function HomePage() {
                 Ujian Baru
               </button>
 
-              {/* Profil Guru Aktif & Tombol Logout */}
+              {/* Profil Guru Aktif (klik untuk Ganti Password / Kode Pemulihan) & Logout */}
               {teacher && (
                 <div className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50/90 py-1 pl-2 pr-1.5">
-                  <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-slate-950 text-[10px] font-bold text-emerald-400">
-                    {teacherInitials}
-                  </div>
-                  <span className="hidden max-w-28 truncate text-xs font-semibold text-slate-800 sm:inline">
-                    {teacher.full_name}
-                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowAccountModal(true)}
+                    title="Ganti Password & Kode Pemulihan Akun"
+                    className="inline-flex items-center gap-1.5 rounded-lg pr-1 text-left transition hover:text-indigo-700"
+                  >
+                    <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-slate-950 text-[10px] font-bold text-emerald-400">
+                      {teacherInitials}
+                    </span>
+                    <span className="hidden max-w-28 truncate text-xs font-semibold text-slate-800 sm:inline">
+                      {teacher.full_name}
+                    </span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => void handleLogout()}
@@ -2543,6 +2554,13 @@ export default function HomePage() {
           );
         }}
       />
+      {showAccountModal && teacher && (
+        <AccountSecurityModal
+          teacher={teacher}
+          onClose={() => setShowAccountModal(false)}
+          onUpdated={(updated) => setTeacher(updated)}
+        />
+      )}
 
       {/* MODAL BUAT PAKET UJIAN BARU */}
       {showCreateModal && (

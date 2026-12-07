@@ -5,8 +5,13 @@ export interface TeacherItem {
   id: number;
   username: string;
   full_name: string;
+  has_recovery_code?: boolean;
   created_at: string;
   last_login_at: string | null;
+}
+
+export interface TeacherWithRecovery extends TeacherItem {
+  recovery_code: string;
 }
 
 export interface AuthStatusResponse {
@@ -231,7 +236,29 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   register: (payload: { username: string; full_name: string; password: string }) =>
-    requestJson<TeacherItem>(`${API_BASE_URL}/auth/register`, {
+    requestJson<TeacherWithRecovery>(`${API_BASE_URL}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  forgotPassword: (payload: {
+    username: string;
+    recovery_code: string;
+    new_password: string;
+  }) =>
+    requestJson<TeacherWithRecovery>(`${API_BASE_URL}/auth/forgot-password`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  changePassword: (payload: { current_password: string; new_password: string }) =>
+    requestJson<TeacherItem>(`${API_BASE_URL}/auth/change-password`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  regenerateRecoveryCode: (payload: { password: string }) =>
+    requestJson<{ recovery_code: string }>(`${API_BASE_URL}/auth/recovery-code/regenerate`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),

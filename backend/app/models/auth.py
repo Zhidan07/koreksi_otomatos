@@ -19,6 +19,7 @@ class Teacher(Base):
     username: Mapped[str] = mapped_column(String(80), unique=True, nullable=False, index=True)
     full_name: Mapped[str] = mapped_column(String(150), nullable=False)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    recovery_code_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
@@ -30,6 +31,10 @@ class Teacher(Base):
         back_populates="teacher",
         cascade="all, delete-orphan",
     )
+
+    @property
+    def has_recovery_code(self) -> bool:
+        return bool(self.recovery_code_hash)
 
 
 class TeacherSession(Base):

@@ -207,3 +207,77 @@ def test_short_password_is_rejected(client: TestClient):
         json={"username": "guru.baru", "full_name": "Guru Baru", "password": "pendek"},
     )
     assert res.status_code == 422
+
+
+def test_recovery_code_forgot_password_and_change_password(client: TestClient):
+    """Guru mendapat kode pemulihan saat daftar, bisa reset lupa password & ganti password."""
+    reg = client.post("/api/v1/auth/register", json=FIRST_TEACHER)
+    assert reg.status_code == 201
+    code1 = reg.json()["recovery_code"]
+    assert code1.startswith("KRS-")
+    assert reg.json()["has_recovery_code"] is True
+
+    # Buat ulang kode pemulihan sambil login (harus konfirmasi password benar)
+    bad_regen = client.post(
+        "/api/v1/auth/recovery-code/regenerate",
+        json={"password": "salahpassword"},
+    )
+    assert bad_regen.status_code == 400
+    regen = client.post(
+        "/api/v1/auth/recovery-code/regenerate",
+        json={"password": FIRST_TEACHER["password"]},
+    )
+    assert regen.status_code == 200
+    code2 = regen.json()["recovery_code"]
+    assert code2 != code1
+
+    assert client.post("/api/v1/auth/logout").status_code == 204
+
+    # Kode pemulihan lama tidak berlaku lagi setelah regenerate
+    bad_reset = client.post(
+        "/api/v1/auth/forgot-password",
+        json={
+            "username": FIRST_TEACHER["username"],
+            "recovery_code": code1,
+            "new_password": "passwordBaru123",
+        },
+    )
+    assert bad_reset.status_code == 400
+
+    # Kode terbaru (meski ditulis huruf kecil tanpa tanda hubung) berhasil reset & merotasi kode
+    ok_reset = client.post(
+        "/api/v1/auth/forgot-password",
+        json={
+            "username": FIRST_TEACHER["username"],
+            "recovery_code": code2.lower().replace("-", ""),
+            "new_password": "passwordBaru123",
+        },
+    )
+    assert ok_reset.status_code == 200, ok_reset.text
+    code3 = ok_reset.json()["recovery_code"]
+    assert code3 != code2
+
+    # Ganti password dari dalam profil
+    assert (
+        client.post(
+            "/api/v1/auth/change-password",
+            json={"current_password": "salah", "new_password": "passwordFinal99"},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/v1/auth/change-password",
+            json={"current_password": "passwordBaru123", "new_password": "passwordFinal99"},
+        ).status_code
+        == 200
+    )
+
+    client.post("/api/v1/auth/logout")
+    assert (
+        client.post(
+            "/api/v1/auth/login",
+            json={"username": FIRST_TEACHER["username"], "password": "passwordFinal99"},
+        ).status_code
+        == 200
+    )

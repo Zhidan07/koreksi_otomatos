@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import re
 import secrets
 import time
 from typing import Annotated
@@ -16,12 +17,24 @@ SESSION_COOKIE_NAME = "koreksi_session"
 SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
 PBKDF2_ITERATIONS = 260_000
 MIN_PASSWORD_LENGTH = 8
+_RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 DbSession = Annotated[Session, Depends(get_db)]
 
 
 def normalize_username(username: str) -> str:
     return username.strip().lower()
+
+
+def normalize_recovery_code(code: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", code.strip().upper())
+
+
+def generate_recovery_code() -> str:
+    """Membuat kode pemulihan 8 karakter mudah dibaca berformat KRS-XXXX-YYYY."""
+    part1 = "".join(secrets.choice(_RECOVERY_ALPHABET) for _ in range(4))
+    part2 = "".join(secrets.choice(_RECOVERY_ALPHABET) for _ in range(4))
+    return f"KRS-{part1}-{part2}"
 
 
 def hash_password(password: str) -> str:
