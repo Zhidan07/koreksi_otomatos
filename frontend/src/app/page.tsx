@@ -154,6 +154,7 @@ export default function HomePage() {
   const [overrides, setOverrides] = useState<Record<number, string>>({});
   const [selectedReviewStudentId, setSelectedReviewStudentId] = useState<string>("");
   const [overlayVersion, setOverlayVersion] = useState<number>(1);
+  const [overlayLoadFailed, setOverlayLoadFailed] = useState(false);
   const [aiStatus, setAiStatus] = useState<AIStatusResponse | null>(null);
   const [teacher, setTeacher] = useState<TeacherItem | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
@@ -578,6 +579,7 @@ export default function HomePage() {
         setActiveSubmission(detail);
         setSelectedReviewStudentId(detail.student_id ? String(detail.student_id) : "");
         setOverlayVersion(Date.now());
+        setOverlayLoadFailed(false);
         setOverrides({});
         setActiveTab("detail");
       }
@@ -599,6 +601,7 @@ export default function HomePage() {
       setActiveSubmission(detail);
       setSelectedReviewStudentId(detail.student_id ? String(detail.student_id) : "");
       setOverlayVersion(Date.now());
+      setOverlayLoadFailed(false);
       setOverrides({});
       setStudioSection("grading");
       setActiveTab("detail");
@@ -694,6 +697,7 @@ export default function HomePage() {
       setActiveSubmission(updated);
       setSelectedReviewStudentId(updated.student_id ? String(updated.student_id) : "");
       setOverlayVersion(Date.now());
+      setOverlayLoadFailed(false);
       setOverrides({});
       await loadExamDetails(selectedExamId);
       setNotice("Verifikasi nama siswa & jawaban berhasil disimpan.");
@@ -2102,7 +2106,7 @@ export default function HomePage() {
                           </div>
 
                           <div className="max-h-[75vh] flex-1 overflow-auto p-4">
-                            {activeSubmission.overlay_file_path ? (
+                            {activeSubmission.overlay_file_path && !overlayLoadFailed ? (
                               <div
                                 className="mx-auto transition-all"
                                 style={{ width: `${canvasZoom}%` }}
@@ -2111,12 +2115,15 @@ export default function HomePage() {
                                 <img
                                   src={api.overlayImageUrl(activeSubmission.id, overlayVersion)}
                                   alt="Lembar jawaban siswa"
+                                  onError={() => setOverlayLoadFailed(true)}
                                   className="h-auto w-full rounded-lg bg-white shadow-lg"
                                 />
                               </div>
                             ) : (
-                              <div className="flex h-64 items-center justify-center text-xs text-slate-400">
-                                Tidak ada pratinjau gambar untuk submisi digital ini.
+                              <div className="flex h-64 items-center justify-center px-6 text-center text-xs text-slate-400">
+                                {activeSubmission.overlay_file_path
+                                  ? "Pratinjau gambar LJK tidak tersedia pada penyimpanan sementara sesi ini."
+                                  : "Pratinjau gambar LJK tidak tersedia untuk lembar hasil migrasi/digital ini."}
                               </div>
                             )}
                           </div>

@@ -68,6 +68,13 @@ def ensure_schema_columns(target_engine: Engine) -> None:
                     conn.execute(
                         text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}")
                     )
+        if target_engine.dialect.name == "postgresql" and inspector.has_table("grading_results"):
+            for col in inspector.get_columns("grading_results"):
+                if col["name"] == "notes" and getattr(col.get("type"), "length", None):
+                    conn.execute(
+                        text("ALTER TABLE grading_results ALTER COLUMN notes TYPE TEXT")
+                    )
+                    break
 
 
 def get_db() -> Generator[Session, None, None]:

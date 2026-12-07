@@ -138,22 +138,82 @@ export default function LoginPage() {
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white p-7 shadow-xl shadow-slate-200/60">
+            {/* Tab Pemisah: Sudah Punya Akun (Masuk) vs Belum Punya Akun (Daftar) */}
+            <div className="mb-6 grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1 text-xs font-semibold">
+              <button
+                type="button"
+                onClick={() => {
+                  setMode("login");
+                  setError(null);
+                }}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 transition ${
+                  !isRegister
+                    ? "bg-white text-indigo-700 shadow-xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <LockKeyhole className="h-3.5 w-3.5" />
+                Sudah Punya Akun
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode("register");
+                  setError(null);
+                }}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 transition ${
+                  isRegister
+                    ? "bg-white text-indigo-700 shadow-xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                Daftar Akun Baru
+              </button>
+            </div>
+
             <div className="mb-6">
               <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 ring-1 ring-indigo-100">
                 {isRegister ? <UserPlus className="h-3 w-3" /> : <LockKeyhole className="h-3 w-3" />}
-                {isRegister ? "Akun guru pertama" : "Masuk sebagai guru"}
+                {isRegister
+                  ? status?.has_teacher
+                    ? "Pendaftaran guru tambahan"
+                    : "Buat akun guru baru"
+                  : "Masuk sebagai guru"}
               </span>
               <h2 className="mt-3 text-2xl font-bold tracking-tight text-slate-900">
-                {isRegister ? "Buat akun guru" : "Selamat datang kembali"}
+                {isRegister ? "Daftar akun guru" : "Selamat datang kembali"}
               </h2>
               <p className="mt-1.5 text-sm text-slate-500">
                 {isRegister
-                  ? "Belum ada akun di sistem ini. Buat akun pertama untuk mulai mengoreksi."
-                  : "Masuk dengan akun guru Anda untuk mengakses paket ujian dan data nilai."}
+                  ? status?.has_teacher
+                    ? "Akun utama sekolah sudah aktif. Pendaftaran guru baru dibuat oleh admin setelah masuk."
+                    : "Belum punya akun? Buat akun guru pertama untuk mulai mengoreksi."
+                  : "Masuk dengan username & password akun guru Anda (mis. zhidan07) untuk membuka data ujian dan nilai."}
               </p>
             </div>
 
-            <form onSubmit={handleSubmit} className="space-y-4">
+            {isRegister && status?.has_teacher ? (
+              <div className="space-y-4">
+                <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-3 text-xs leading-relaxed text-indigo-900">
+                  Demi keamanan data nilai siswa, pendaftaran mandiri ditutup setelah akun admin
+                  guru aktif. Silakan masuk terlebih dahulu, lalu tambahkan akun guru lain melalui
+                  tombol <strong>+ Guru</strong> di kanan atas.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode("login");
+                    setError(null);
+                  }}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm shadow-indigo-200 transition hover:bg-indigo-700"
+                >
+                  Ke halaman Masuk (Sudah Punya Akun)
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              </div>
+            ) : (
+              <form onSubmit={handleSubmit} className="space-y-4">
               {isRegister && (
                 <label className="block">
                   <span className="mb-1.5 block text-xs font-semibold text-slate-700">
@@ -235,6 +295,7 @@ export default function LoginPage() {
                 )}
               </button>
             </form>
+            )}
 
             {status?.has_teacher && (
               <p className="mt-5 text-center text-xs text-slate-500">
