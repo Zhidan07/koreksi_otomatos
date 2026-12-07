@@ -9,7 +9,8 @@ from app.core.config import settings
 from app.core.database import Base, get_db
 from app.main import create_app
 from app.services.omr.layout import render_ljk_template
-from app.services.omr.processor import read_omr_sheet
+from app.services.omr.processor import read_answer_sheet, read_omr_sheet
+from app.services.omr.table_reader import read_table_sheet, render_table_ljk_sheet
 
 TEST_TEACHER = {"username": "guru.uji", "full_name": "Guru Uji", "password": "rahasia123"}
 
@@ -100,6 +101,30 @@ def test_omr_reads_skewed_sheet_accurately():
     assert omr_out.detected_answers[8].needs_review is True
     assert omr_out.detected_answers[9].detected_answer is None
     assert omr_out.detected_answers[10].detected_answer == "E"
+
+
+def test_table_style_sheet_reads_crossed_marks():
+    """LJK cetak bertabel (NO | A-E) dengan jawaban dicoret harus terbaca, bukan 0."""
+    marks = {1: "A", 2: "C", 3: "E", 5: "B", 7: "D", 10: "A"}
+    sheet = render_table_ljk_sheet(
+        total_questions=10,
+        choices_count=5,
+        sample_marks=marks,
+    )
+    skewed = _make_skewed_photo(sheet)
+
+    table_read = read_table_sheet(skewed, total_questions=10, choices_count=5)
+    assert table_read is not None
+    assert table_read.rows_found == 25
+    for question, expected in marks.items():
+        assert table_read.detected_answers[question].detected_answer == expected
+    for question in (4, 6, 8, 9):
+        assert table_read.detected_answers[question].detected_answer is None
+
+    # Pembaca utama harus memakai grid tabel ini, bukan bulatan OMR yang tidak ada.
+    fallback = read_answer_sheet(skewed, total_questions=10, choices_count=5)
+    assert fallback.variant == "table"
+    assert fallback.detected_answers[2].detected_answer == "C"
 
 
 def test_end_to_end_exam_omr_and_review_flow(client: TestClient):

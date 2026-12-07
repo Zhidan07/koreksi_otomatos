@@ -8,14 +8,20 @@ import {
   BookMarked,
   BookOpen,
   CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Download,
   Eye,
   FileCheck2,
   FileSpreadsheet,
   FileText,
+  Filter,
   GraduationCap,
   KeyRound,
   Layers,
+  LayoutDashboard,
   LogOut,
   Plus,
   ScanLine,
@@ -27,12 +33,14 @@ import {
   UserPlus,
   Users,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import { AiSettingsModal } from "@/components/AiSettingsModal";
 import { AnswerKeyEditorModal } from "@/components/AnswerKeyEditorModal";
 import { StudentDatabaseModal } from "@/components/StudentDatabaseModal";
-import { TeacherAccountsModal } from "@/components/TeacherAccountsModal";
 import { SubjectDatabaseModal } from "@/components/SubjectDatabaseModal";
+import { TeacherAccountsModal } from "@/components/TeacherAccountsModal";
 import { parseSmartAnswerKey } from "@/lib/answerKeyParser";
 import {
   api,
@@ -41,9 +49,9 @@ import {
   type ItemAnalysisStat,
   type StudentItem,
   type SubjectItem,
-  type TeacherItem,
   type SubmissionDetail,
   type SubmissionSummary,
+  type TeacherItem,
 } from "@/lib/api";
 
 const CHOICE_LETTERS = ["A", "B", "C", "D", "E"];
@@ -84,6 +92,7 @@ function getScorePredicate(pct: number): {
     badgeClass: "bg-red-100 text-red-700 border-red-200",
   };
 }
+
 const SCHOOL_SUBJECT_PRESETS = [
   "Qurdits",
   "Bahasa Arab",
@@ -124,7 +133,11 @@ const SCHOOL_SUBJECT_PRESETS = [
   "Su'bul Iman",
   "Akhlak Banin Banat",
 ];
+
+type StudioSection = "dashboard" | "grading";
 type WorkspaceTab = "overview" | "detail" | "analysis";
+type QuestionFilter = "all" | "attention" | "written";
+type InspectorDockTab = "questions" | "ai";
 
 export default function HomePage() {
   const router = useRouter();
@@ -145,8 +158,18 @@ export default function HomePage() {
   const [teacher, setTeacher] = useState<TeacherItem | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
 
+  // Navigasi Studio
+  const [studioSection, setStudioSection] = useState<StudioSection>("grading");
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("overview");
+  const [inspectorTab, setInspectorTab] = useState<InspectorDockTab>("questions");
+  const [questionFilter, setQuestionFilter] = useState<QuestionFilter>("all");
+  const [canvasZoom, setCanvasZoom] = useState<number>(100);
   const [searchExam, setSearchExam] = useState("");
+  const [searchSubmission, setSearchSubmission] = useState("");
+  const [submissionFilter, setSubmissionFilter] = useState<"all" | "review">("all");
+  const [showMissingPanel, setShowMissingPanel] = useState(false);
+
+  // Modal kontrol
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showStudentModal, setShowStudentModal] = useState(false);
   const [showSubjectModal, setShowSubjectModal] = useState(false);
@@ -160,6 +183,7 @@ export default function HomePage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<string | null>(null);
 
   // Form buat ujian
   const [title, setTitle] = useState("");
@@ -171,9 +195,11 @@ export default function HomePage() {
   const [correctScore, setCorrectScore] = useState(1);
   const [answerKeyText, setAnswerKeyText] = useState("A B C D E A B C D E");
 
-  // Form Batch Upload LJK (tanpa wajib ketik nama)
+  // Form Batch Upload LJK
   const [batchFiles, setBatchFiles] = useState<File[]>([]);
-  const [pdfMode, setPdfMode] = useState<"auto" | "per_file" | "per_page">("auto");
+  const [pdfMode, setPdfMode] = useState<
+    "auto" | "single_student" | "per_2_pages" | "per_file" | "per_page"
+  >("auto");
 
   // Form lembar soal referensi
   const [questionSheetFile, setQuestionSheetFile] = useState<File | null>(null);
@@ -192,6 +218,30 @@ export default function HomePage() {
     );
   }, [exams, searchExam]);
 
+  const filteredSubmissions = useMemo(() => {
+    const q = searchSubmission.trim().toLowerCase();
+    return submissions.filter((s) => {
+      if (submissionFilter === "review" && !s.needs_review) return false;
+      if (!q) return true;
+      return (
+        s.student_name.toLowerCase().includes(q) ||
+        (s.student_identifier ?? "").toLowerCase().includes(q) ||
+        (s.class_name ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [submissions, searchSubmission, submissionFilter]);
+
+  // Paket ujian sudah mengikat satu kelas: pilihan siswa hanya dari kelas itu agar tidak
+  // tertukar dengan siswa kelas lain yang namanya mirip.
+  const examClassStudents = useMemo(() => {
+    const targetClass = (selectedExam?.target_class ?? "").trim().toLowerCase();
+    if (!targetClass) return students;
+    const scoped = students.filter(
+      (s) => (s.class_name ?? "").trim().toLowerCase() === targetClass,
+    );
+    return scoped.length > 0 ? scoped : students;
+  }, [students, selectedExam?.target_class]);
+
   const kpiStats = useMemo(() => {
     const totalSubs = submissions.length;
     const avgPct =
@@ -199,7 +249,12 @@ export default function HomePage() {
         ? (submissions.reduce((acc, s) => acc + s.percentage, 0) / totalSubs).toFixed(1)
         : "0.0";
     const needReviewCount = submissions.filter((s) => s.needs_review).length;
-    return { totalSubs, avgPct, needReviewCount };
+    const gradeCounts = { A: 0, B: 0, C: 0, D: 0 };
+    for (const s of submissions) {
+      const g = getScorePredicate(s.percentage).grade as "A" | "B" | "C" | "D";
+      gradeCounts[g] += 1;
+    }
+    return { totalSubs, avgPct, needReviewCount, gradeCounts };
   }, [submissions]);
 
   const loadMasterData = useCallback(async () => {
@@ -218,6 +273,8 @@ export default function HomePage() {
       if (statusData) setAiStatus(statusData);
       if (examList.length > 0 && selectedExamId === null) {
         setSelectedExamId(examList[0].id);
+      } else if (examList.length === 0) {
+        setStudioSection("dashboard");
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Gagal memuat data awal.");
@@ -351,8 +408,7 @@ export default function HomePage() {
     setLoading(true);
     try {
       const nQuestions = parsedCreateKey.answers.length;
-      const autoWeight =
-        correctScore === 1 ? Number((100 / nQuestions).toFixed(4)) : 1;
+      const autoWeight = correctScore === 1 ? Number((100 / nQuestions).toFixed(4)) : 1;
       const created = await api.createExam({
         title: title.trim(),
         subject: subject.trim() || null,
@@ -377,6 +433,7 @@ export default function HomePage() {
       setShowCreateModal(false);
       await loadMasterData();
       setSelectedExamId(created.id);
+      setStudioSection("grading");
       setNotice(`Paket ujian "${created.title}" berhasil dibuat.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Gagal membuat ujian.");
@@ -457,12 +514,56 @@ export default function HomePage() {
     setError(null);
     setNotice(null);
     setLoading(true);
+
+    let totalProcessed = 0;
+    let totalMatched = 0;
+    let totalReview = 0;
+    let lastSingleSubmissionId: number | null = null;
+
+    const hasWrittenExam =
+      selectedExam !== null &&
+      (selectedExam.short_answer_count > 0 ||
+        selectedExam.essay_count > 0 ||
+        selectedExam.grading_mode === "ai_vision");
+    const allImages = batchFiles.every((f) => !f.name.toLowerCase().endsWith(".pdf"));
+    const sendTogetherAsGroup =
+      pdfMode === "single_student" ||
+      pdfMode === "per_2_pages" ||
+      (pdfMode === "auto" && hasWrittenExam && allImages && batchFiles.length >= 2 && batchFiles.length <= 4);
+
     try {
-      const res = await api.uploadBatchOmr(selectedExamId, batchFiles, pdfMode);
+      if (sendTogetherAsGroup) {
+        setUploadProgress(
+          `Menggabungkan & mengoreksi ${batchFiles.length} halaman/foto...`,
+        );
+        const res = await api.uploadBatchOmr(selectedExamId, batchFiles, pdfMode);
+        totalProcessed += res.processed_count;
+        totalMatched += res.auto_matched_count;
+        totalReview += res.needs_review_count;
+        if (res.submissions.length > 0) {
+          lastSingleSubmissionId = res.submissions[0].id;
+        }
+        await loadExamDetails(selectedExamId);
+      } else {
+        for (let idx = 0; idx < batchFiles.length; idx += 1) {
+          const currentFile = batchFiles[idx];
+          setUploadProgress(
+            `Mengoreksi berkas ${idx + 1}/${batchFiles.length}: ${currentFile.name.slice(0, 28)}...`,
+          );
+          const res = await api.uploadBatchOmr(selectedExamId, [currentFile], pdfMode);
+          totalProcessed += res.processed_count;
+          totalMatched += res.auto_matched_count;
+          totalReview += res.needs_review_count;
+          if (res.submissions.length > 0) {
+            lastSingleSubmissionId = res.submissions[0].id;
+          }
+          await loadExamDetails(selectedExamId);
+        }
+      }
+
       setBatchFiles([]);
-      await loadExamDetails(selectedExamId);
-      if (res.submissions.length === 1) {
-        const detail = await api.getSubmission(res.submissions[0].id);
+      if (totalProcessed === 1 && lastSingleSubmissionId !== null) {
+        const detail = await api.getSubmission(lastSingleSubmissionId);
         setActiveSubmission(detail);
         setSelectedReviewStudentId(detail.student_id ? String(detail.student_id) : "");
         setOverlayVersion(Date.now());
@@ -470,11 +571,12 @@ export default function HomePage() {
         setActiveTab("detail");
       }
       setNotice(
-        `${res.processed_count} lembar selesai dikoreksi (${res.auto_matched_count} otomatis cocok dengan Database Siswa, ${res.needs_review_count} perlu dicek).`,
+        `${totalProcessed} lembar selesai dikoreksi (${totalMatched} otomatis cocok dengan Database Siswa, ${totalReview} perlu dicek).`,
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Gagal memproses batch LJK.");
     } finally {
+      setUploadProgress(null);
       setLoading(false);
     }
   }
@@ -487,6 +589,7 @@ export default function HomePage() {
       setSelectedReviewStudentId(detail.student_id ? String(detail.student_id) : "");
       setOverlayVersion(Date.now());
       setOverrides({});
+      setStudioSection("grading");
       setActiveTab("detail");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Gagal memuat detail jawaban.");
@@ -501,6 +604,7 @@ export default function HomePage() {
       const updated = await api.runAiAnalysis(activeSubmission.id);
       setActiveSubmission(updated);
       await loadExamDetails(selectedExamId);
+      setInspectorTab("ai");
       setNotice("Analisis AI lembar jawaban berhasil diperbarui.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Gagal menjalankan analisis AI.");
@@ -569,8 +673,27 @@ export default function HomePage() {
     activeSubmission !== null &&
     (selectedReviewStudentId ? Number(selectedReviewStudentId) : null) !==
       (activeSubmission.student_id ?? null);
-  const hasPendingReviewEdits =
-    Object.keys(overrides).length > 0 || studentChangedInReview;
+  const hasPendingReviewEdits = Object.keys(overrides).length > 0 || studentChangedInReview;
+
+  const activeSubIndex = useMemo(() => {
+    if (!activeSubmission) return -1;
+    return submissions.findIndex((s) => s.id === activeSubmission.id);
+  }, [submissions, activeSubmission]);
+
+  const filteredQuestionResults = useMemo(() => {
+    if (!activeSubmission) return [];
+    return activeSubmission.results.filter((item) => {
+      const statInfo = analysis.find((a) => a.question_number === item.question_number);
+      const qType = statInfo?.question_type ?? "multiple_choice";
+      if (questionFilter === "attention") {
+        return !item.is_correct || item.needs_review;
+      }
+      if (questionFilter === "written") {
+        return qType !== "multiple_choice";
+      }
+      return true;
+    });
+  }, [activeSubmission, analysis, questionFilter]);
 
   const teacherInitials = useMemo(() => {
     if (!teacher) return "G";
@@ -588,580 +711,1071 @@ export default function HomePage() {
 
   if (!authChecked) {
     return (
-      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-slate-50 text-slate-500">
-        <div className="h-8 w-8 animate-spin rounded-full border-2 border-indigo-500 border-t-transparent" />
-        <p className="text-sm">Memeriksa sesi login…</p>
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-slate-950 text-slate-300">
+        <div className="h-9 w-9 animate-spin rounded-full border-2 border-indigo-400 border-t-transparent" />
+        <p className="text-sm font-medium">Memuat Studio Koreksi Otomatos…</p>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-slate-100 via-slate-50 to-indigo-100/40">
-      {/* Top Navbar */}
-      <nav className="sticky top-0 z-30 border-b border-slate-200/70 bg-white/80 backdrop-blur-xl">
-        <div className="h-0.5 w-full bg-gradient-to-r from-indigo-600 via-blue-500 to-emerald-400" />
-        <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3.5 sm:px-6 lg:px-8">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-600 to-blue-600 text-white shadow-sm shadow-indigo-200">
-              <GraduationCap className="h-5 w-5" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-base font-bold tracking-tight text-slate-900">
-                  Koreksi Otomatos
-                </span>
-                <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 ring-1 ring-indigo-200">
-                  v0.3 Batch + DB Siswa
-                </span>
-              </div>
-              <p className="text-xs text-slate-500">
-                Koreksi LJK Cepat, Pencocokan Nama Siswa Otomatis & Analisis Gemini 4
-              </p>
-            </div>
-          </div>
+    <div className="flex min-h-screen bg-slate-100/90 text-slate-900">
+      {/* DARK SLATE ICON RAIL (GRADESCOPE STUDIO SIDEBAR) */}
+      <aside className="fixed inset-y-0 left-0 z-40 hidden w-20 flex-col items-center justify-between border-r border-slate-800/90 bg-slate-950 py-4 text-slate-400 shadow-xl lg:flex">
+        <div className="flex w-full flex-col items-center gap-5">
+          {/* Brand Logo */}
+          <button
+            type="button"
+            onClick={() => setStudioSection("dashboard")}
+            title="Koreksi Otomatos — Ringkasan"
+            className="group flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500 via-indigo-600 to-emerald-500 text-white shadow-lg shadow-indigo-950/60 ring-1 ring-white/20 transition hover:scale-105"
+          >
+            <GraduationCap className="h-5 w-5" />
+          </button>
 
-          <div className="flex items-center gap-2.5">
+          <div className="h-px w-10 bg-slate-800" />
+
+          {/* Navigasi Utama */}
+          <nav className="flex w-full flex-col items-center gap-2 px-2">
             <button
               type="button"
-              onClick={() => setShowAiSettingsModal(true)}
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold shadow-xs transition ${
-                aiStatus?.has_gemini_key
-                  ? "border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
-                  : "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+              onClick={() => setStudioSection("dashboard")}
+              className={`group relative flex w-full flex-col items-center gap-1 rounded-xl py-2.5 text-[10px] font-semibold transition ${
+                studioSection === "dashboard"
+                  ? "bg-indigo-600/20 text-white ring-1 ring-indigo-500/40"
+                  : "text-slate-400 hover:bg-slate-900 hover:text-slate-100"
               }`}
             >
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>{aiStatus?.has_gemini_key ? "AI: Gemini Aktif" : "Setup API Key AI"}</span>
+              {studioSection === "dashboard" && (
+                <span className="absolute left-0 top-2.5 h-6 w-1 rounded-r-full bg-emerald-400" />
+              )}
+              <LayoutDashboard className="h-4 w-4" />
+              <span>Beranda</span>
             </button>
+
             <button
               type="button"
-              onClick={() => setShowSubjectModal(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 shadow-xs transition hover:border-indigo-400 hover:text-indigo-700"
+              onClick={() => setStudioSection("grading")}
+              className={`group relative flex w-full flex-col items-center gap-1 rounded-xl py-2.5 text-[10px] font-semibold transition ${
+                studioSection === "grading"
+                  ? "bg-indigo-600/20 text-white ring-1 ring-indigo-500/40"
+                  : "text-slate-400 hover:bg-slate-900 hover:text-slate-100"
+              }`}
             >
-              <BookMarked className="h-4 w-4 text-indigo-600" />
-              Mata Pelajaran ({subjects.length})
+              {studioSection === "grading" && (
+                <span className="absolute left-0 top-2.5 h-6 w-1 rounded-r-full bg-emerald-400" />
+              )}
+              <ScanLine className="h-4 w-4" />
+              <span>Studio</span>
             </button>
+
             <button
               type="button"
               onClick={() => setShowStudentModal(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 shadow-xs transition hover:border-emerald-400 hover:text-emerald-700"
+              className="relative flex w-full flex-col items-center gap-1 rounded-xl py-2.5 text-[10px] font-semibold text-slate-400 transition hover:bg-slate-900 hover:text-slate-100"
             >
-              <Users className="h-4 w-4 text-emerald-600" />
-              Database Siswa ({students.length})
+              <Users className="h-4 w-4 text-emerald-400" />
+              <span>Siswa</span>
+              <span className="rounded-full bg-slate-800 px-1.5 text-[9px] font-bold text-slate-300">
+                {students.length}
+              </span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setShowSubjectModal(true)}
+              className="relative flex w-full flex-col items-center gap-1 rounded-xl py-2.5 text-[10px] font-semibold text-slate-400 transition hover:bg-slate-900 hover:text-slate-100"
+            >
+              <BookMarked className="h-4 w-4 text-indigo-400" />
+              <span>Mapel</span>
+              <span className="rounded-full bg-slate-800 px-1.5 text-[9px] font-bold text-slate-300">
+                {subjects.length}
+              </span>
+            </button>
+
             <button
               type="button"
               onClick={() => setShowCreateModal(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-indigo-200 transition hover:bg-indigo-700"
+              title="Buat Paket Ujian Baru"
+              className="mt-1 flex w-full flex-col items-center gap-1 rounded-xl bg-indigo-600 py-2.5 text-[10px] font-bold text-white shadow-md shadow-indigo-950/60 transition hover:bg-indigo-500"
             >
               <Plus className="h-4 w-4" />
-              Buat Ujian
+              <span>Ujian Baru</span>
             </button>
-
-            {teacher && (
-              <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white py-1.5 pl-1.5 pr-1 shadow-xs">
-                <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-indigo-600 to-blue-600 text-[11px] font-bold text-white">
-                  {teacherInitials}
-                </div>
-                <div className="hidden leading-tight sm:block">
-                  <div className="max-w-[9rem] truncate text-[11px] font-semibold text-slate-800">
-                    {teacher.full_name}
-                  </div>
-                  <div className="text-[10px] text-slate-500">@{teacher.username}</div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowTeacherModal(true)}
-                  title="Kelola akun guru"
-                  className="rounded-lg p-1.5 text-slate-400 transition hover:bg-indigo-50 hover:text-indigo-600"
-                >
-                  <UserPlus className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleLogout()}
-                  title="Keluar"
-                  className="rounded-lg p-1.5 text-slate-400 transition hover:bg-red-50 hover:text-red-600"
-                >
-                  <LogOut className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            )}
-          </div>
+          </nav>
         </div>
-      </nav>
 
-      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
-        {error && (
-          <div className="mb-5 flex items-center justify-between rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-            <div className="flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 shrink-0" />
-              <span>{error}</span>
-            </div>
-            <button type="button" onClick={() => setError(null)}>
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-        )}
-        {notice && (
-          <div className="mb-5 flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
-            <div className="flex items-center gap-2">
-              <CheckCircle2 className="h-4 w-4 shrink-0" />
-              <span>{notice}</span>
-            </div>
-            <button type="button" onClick={() => setNotice(null)}>
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-        )}
+        {/* Kontrol Bawah Rail: AI, Akun Guru, Profil & Logout */}
+        <div className="flex w-full flex-col items-center gap-2.5 px-2">
+          <button
+            type="button"
+            onClick={() => setShowAiSettingsModal(true)}
+            title={
+              aiStatus?.has_gemini_key
+                ? `AI Gemini Aktif (${aiStatus.model})`
+                : "Konfigurasi API Key Gemini AI"
+            }
+            className="relative flex w-full flex-col items-center gap-1 rounded-xl py-2 text-[10px] font-semibold text-slate-300 transition hover:bg-slate-900"
+          >
+            <span
+              className={`absolute right-3 top-2 h-2 w-2 rounded-full ${
+                aiStatus?.has_gemini_key ? "bg-emerald-400 shadow-xs shadow-emerald-400" : "bg-amber-400"
+              }`}
+            />
+            <Sparkles
+              className={`h-4 w-4 ${
+                aiStatus?.has_gemini_key ? "text-emerald-400" : "text-amber-400"
+              }`}
+            />
+            <span>AI Key</span>
+          </button>
 
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* Sidebar Daftar Ujian */}
-          <aside className="space-y-4 lg:col-span-3">
-            <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm">
-              <div className="mb-3 flex items-center justify-between">
-                <h2 className="flex items-center gap-2 text-sm font-bold text-slate-800">
-                  <Layers className="h-4 w-4 text-indigo-600" />
-                  Paket Ujian ({exams.length})
-                </h2>
+          {teacher && (
+            <>
+              <button
+                type="button"
+                onClick={() => setShowTeacherModal(true)}
+                title="Kelola Akun Guru & Ustadz"
+                className="flex w-full flex-col items-center gap-1 rounded-xl py-2 text-[10px] font-semibold text-slate-400 transition hover:bg-slate-900 hover:text-slate-100"
+              >
+                <UserPlus className="h-4 w-4" />
+                <span>Tim Guru</span>
+              </button>
+
+              <div className="h-px w-10 bg-slate-800" />
+
+              <div
+                title={`${teacher.full_name} (@${teacher.username})`}
+                className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-slate-800 to-slate-900 text-xs font-bold text-emerald-300 ring-1 ring-slate-700"
+              >
+                {teacherInitials}
               </div>
 
-              <div className="relative mb-3">
-                <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-                <input
-                  value={searchExam}
-                  onChange={(e) => setSearchExam(e.target.value)}
-                  placeholder="Cari ujian / kelas..."
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2 pl-9 pr-3 text-xs focus:border-indigo-500 focus:bg-white focus:outline-none"
-                />
-              </div>
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                title="Keluar dari sesi login"
+                className="flex w-full items-center justify-center rounded-xl py-2 text-slate-500 transition hover:bg-red-950/60 hover:text-red-400"
+              >
+                <LogOut className="h-4 w-4" />
+              </button>
+            </>
+          )}
+        </div>
+      </aside>
 
-              {filteredExams.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-200 p-4 text-center text-xs text-slate-500">
-                  Belum ada ujian. Klik <strong>Buat Ujian</strong> di kanan atas.
+      {/* MAIN STUDIO WORKSPACE */}
+      <div className="flex min-h-screen flex-1 flex-col lg:pl-20">
+        {/* TOP STUDIO COMMAND BAR */}
+        <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/90 backdrop-blur-md">
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
+            {/* Kiri: Brand Mobile + Pemilih Cepat Ujian Aktif */}
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-2 lg:hidden">
+                <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-slate-950 text-emerald-400">
+                  <GraduationCap className="h-4 w-4" />
                 </div>
-              ) : (
-                <ul className="max-h-[540px] space-y-2 overflow-y-auto pr-1">
-                  {filteredExams.map((exam) => {
-                    const active = exam.id === selectedExamId;
-                    return (
-                      <li key={exam.id} className="group relative">
-                        <button
-                          type="button"
-                          onClick={() => setSelectedExamId(exam.id)}
-                          className={`w-full rounded-xl border p-3 pr-9 text-left transition ${
-                            active
-                              ? "border-indigo-500 bg-indigo-50/70 shadow-sm"
-                              : "border-slate-200/70 bg-white hover:border-slate-300 hover:bg-slate-50"
-                          }`}
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <span className="line-clamp-1 text-sm font-semibold text-slate-900">
-                              {exam.title}
-                            </span>
-                            {(exam.question_sheet_path || exam.question_sheet_notes) && (
-                              <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
-                                Soal
-                              </span>
-                            )}
-                          </div>
-                          <div className="mt-1 text-xs text-slate-500">
-                            {exam.subject ?? "Umum"}
-                            {exam.target_class ? ` • ${exam.target_class}` : ""} •{" "}
-                            {exam.total_questions} soal
-                            {exam.short_answer_count > 0 || exam.essay_count > 0
-                              ? ` (${exam.mc_count} PG, ${exam.short_answer_count} Isian, ${exam.essay_count} Esai)`
-                              : ""}
-                          </div>
-                        </button>
-                        <button
-                          type="button"
-                          title="Hapus paket ujian"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleDeleteExam(exam);
-                          }}
-                          className="absolute right-2.5 top-3 rounded-lg p-1 text-slate-400 transition hover:bg-red-50 hover:text-red-600"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
+                <span className="text-sm font-bold text-slate-900">Koreksi Otomatos</span>
+              </div>
+
+              {/* Segmented Switcher Beranda vs Studio */}
+              <div className="inline-flex rounded-xl bg-slate-100 p-1">
+                <button
+                  type="button"
+                  onClick={() => setStudioSection("dashboard")}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    studioSection === "dashboard"
+                      ? "bg-white text-slate-900 shadow-xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <LayoutDashboard className="h-3.5 w-3.5 text-indigo-600" />
+                  Beranda
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStudioSection("grading")}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    studioSection === "grading"
+                      ? "bg-slate-950 text-white shadow-xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <ScanLine className="h-3.5 w-3.5 text-emerald-400" />
+                  Studio Koreksi
+                </button>
+              </div>
+
+              {/* Pemilih Cepat Paket Ujian */}
+              {exams.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <span className="hidden text-xs font-medium text-slate-400 sm:inline">/</span>
+                  <div className="relative flex items-center">
+                    <Layers className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-indigo-600" />
+                    <select
+                      value={selectedExamId ?? ""}
+                      onChange={(e) => {
+                        setSelectedExamId(Number(e.target.value));
+                        setStudioSection("grading");
+                      }}
+                      className="rounded-xl border border-slate-200 bg-slate-50/90 py-1.5 pl-8 pr-8 text-xs font-bold text-slate-800 transition hover:border-indigo-300 focus:border-indigo-500 focus:bg-white focus:outline-none"
+                    >
+                      {exams.map((ex) => (
+                        <option key={ex.id} value={ex.id}>
+                          {ex.title}
+                          {ex.target_class ? ` — Kls ${ex.target_class}` : ""} ({ex.total_questions}{" "}
+                          Soal)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
               )}
             </div>
-          </aside>
 
-          {/* Area Kerja Utama */}
-          <section className="space-y-6 lg:col-span-9">
-            {selectedExam ? (
-              <>
-                {/* Header Ujian, Export & KPI Cards */}
-                <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
-                  <div className="flex flex-col gap-4 border-b border-slate-100 pb-4 sm:flex-row sm:items-center sm:justify-between">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
-                          {selectedExam.subject ?? "Mata Pelajaran Umum"}
-                        </span>
-                        {selectedExam.target_class && (
-                          <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold text-indigo-700">
-                            Kelas: {selectedExam.target_class}
-                          </span>
-                        )}
-                        <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700">
-                          {selectedExam.total_questions} Soal (
-                          {selectedExam.mc_count || selectedExam.total_questions} PG
-                          {selectedExam.short_answer_count > 0
-                            ? ` • ${selectedExam.short_answer_count} Isian`
-                            : ""}
-                          {selectedExam.essay_count > 0
-                            ? ` • ${selectedExam.essay_count} Esai`
-                            : ""}
-                          )
-                        </span>
-                        {selectedExam.arabic_mode !== "standard" && (
-                          <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-900">
-                            {selectedExam.arabic_mode === "strict_harakat"
-                              ? "Arab: Ketat Harakat"
-                              : "Arab: Toleran Gundul"}
-                          </span>
-                        )}
-                        {selectedExam.grading_mode === "ai_vision" && (
-                          <span className="rounded-full bg-purple-100 px-2.5 py-0.5 text-xs font-semibold text-purple-800">
-                            Mode AI Pondok
-                          </span>
-                        )}
-                      </div>
-                      <h1 className="mt-1.5 text-xl font-bold text-slate-900">
-                        {selectedExam.title}
-                      </h1>
+            {/* Kanan: Status AI + Aksi Cepat Ujian */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAiSettingsModal(true)}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                  aiStatus?.has_gemini_key
+                    ? "border-emerald-200 bg-emerald-50/90 text-emerald-800 hover:bg-emerald-100"
+                    : "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                }`}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    aiStatus?.has_gemini_key ? "bg-emerald-500" : "bg-amber-500"
+                  }`}
+                />
+                <span>{aiStatus?.has_gemini_key ? "Gemini 4 Aktif" : "Setup API Key AI"}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowStudentModal(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-400 hover:text-emerald-700 lg:hidden"
+              >
+                <Users className="h-3.5 w-3.5 text-emerald-600" />
+                Siswa ({students.length})
+              </button>
+
+              {selectedExam && studioSection === "grading" && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setShowAnswerKeyModal(true)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/80 px-3 py-1.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-100"
+                  >
+                    <KeyRound className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Kunci & Rubrik</span>
+                  </button>
+
+                  <a
+                    href={api.ljkTemplateUrl(selectedExam.id)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
+                  >
+                    <Download className="h-3.5 w-3.5 text-slate-500" />
+                    <span className="hidden md:inline">Template LJK</span>
+                  </a>
+
+                  <a
+                    href={api.exportXlsxUrl(selectedExam.id)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-700"
+                  >
+                    <FileSpreadsheet className="h-3.5 w-3.5" />
+                    <span>Export Excel</span>
+                  </a>
+
+                  <a
+                    href={api.exportCsvUrl(selectedExam.id)}
+                    className="hidden items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 transition hover:bg-slate-50 xl:inline-flex"
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    CSV
+                  </a>
+                </>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setShowCreateModal(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-slate-950 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-700 lg:hidden"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Ujian Baru
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {/* AREA KONTEN UTAMA */}
+        <main className="mx-auto w-full max-w-[1600px] flex-1 px-4 py-5 sm:px-6">
+          {/* Notifikasi Error & Sukses */}
+          {error && (
+            <div className="mb-4 flex items-center justify-between rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800 shadow-xs">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-red-600" />
+                <span>{error}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setError(null)}
+                className="rounded-lg p-1 hover:bg-red-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+          {notice && (
+            <div className="mb-4 flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-900 shadow-xs">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                <span>{notice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                className="rounded-lg p-1 hover:bg-emerald-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+
+          {/* ===================================================================== */}
+          {/* MODE 1: BERANDA RINGKASAN & KATALOG PAKET UJIAN                       */}
+          {/* ===================================================================== */}
+          {studioSection === "dashboard" && (
+            <div className="space-y-6">
+              {/* Hero Banner Dark Slate */}
+              <div className="relative overflow-hidden rounded-2xl bg-gradient-to-r from-slate-950 via-indigo-950 to-slate-900 p-6 text-white shadow-lg sm:p-7">
+                <div
+                  aria-hidden
+                  className="pointer-events-none absolute -right-16 -top-20 h-64 w-64 rounded-full bg-indigo-500/20 blur-3xl"
+                />
+                <div
+                  aria-hidden
+                  className="pointer-events-none absolute -bottom-24 right-32 h-56 w-56 rounded-full bg-emerald-400/15 blur-3xl"
+                />
+                <div className="relative flex flex-col justify-between gap-5 md:flex-row md:items-center">
+                  <div className="space-y-1.5">
+                    <div className="inline-flex items-center gap-2 rounded-full bg-white/10 px-3 py-1 text-[11px] font-semibold text-emerald-300 ring-1 ring-white/15">
+                      <Sparkles className="h-3 w-3" />
+                      Studio Evaluasi OMR & AI Vision • Skala Nilai 0–100
                     </div>
-                    <div className="flex flex-wrap gap-2">
+                    <h1 className="text-xl font-bold tracking-tight sm:text-2xl">
+                      Selamat bertugas, {teacher?.full_name ?? "Pengajar"}!
+                    </h1>
+                    <p className="max-w-2xl text-xs leading-relaxed text-slate-300 sm:text-sm">
+                      Kelola paket ujian umum maupun kitab pesantren, pindai LJK atau foto lembar
+                      uraian sekaligus, dan periksa hasil koreksi AI di ruang kerja layar lebar.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2.5">
+                    {selectedExam && (
                       <button
                         type="button"
-                        onClick={() => setShowAnswerKeyModal(true)}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-white px-3 py-2 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-50"
+                        onClick={() => setStudioSection("grading")}
+                        className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-bold text-slate-950 shadow-sm transition hover:bg-emerald-400"
                       >
-                        <KeyRound className="h-3.5 w-3.5" />
-                        Edit Kunci Jawaban
+                        <ScanLine className="h-4 w-4" />
+                        Buka Studio Koreksi
                       </button>
-                      <a
-                        href={api.ljkTemplateUrl(selectedExam.id)}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-100"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        Template LJK
-                      </a>
-                      <a
-                        href={api.exportXlsxUrl(selectedExam.id)}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-100"
-                      >
-                        <FileSpreadsheet className="h-3.5 w-3.5" />
-                        Export Excel
-                      </a>
-                      <a
-                        href={api.exportCsvUrl(selectedExam.id)}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-100"
-                      >
-                        <FileText className="h-3.5 w-3.5" />
-                        CSV
-                      </a>
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteExam(selectedExam)}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-600 transition hover:bg-red-100"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        Hapus Ujian
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* KPI Grid */}
-                  <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
-                    <div className="rounded-xl border border-slate-100 bg-slate-50/70 p-3.5">
-                      <div className="text-xs font-medium text-slate-500">Dikoreksi</div>
-                      <div className="mt-1 text-2xl font-bold text-slate-900">
-                        {kpiStats.totalSubs}
-                      </div>
-                    </div>
-                    <div className="rounded-xl border border-slate-100 bg-slate-50/70 p-3.5">
-                      <div className="text-xs font-medium text-slate-500">Rata-Rata (0–100)</div>
-                      <div className="mt-1 flex items-baseline gap-1 text-2xl font-bold text-indigo-700">
-                        <span>{kpiStats.avgPct.replace(".", ",")}</span>
-                        <span className="text-xs font-medium text-slate-400">/ 100</span>
-                      </div>
-                    </div>
-                    <div className="rounded-xl border border-slate-100 bg-slate-50/70 p-3.5">
-                      <div className="text-xs font-medium text-slate-500">Perlu Cek</div>
-                      <div
-                        className={`mt-1 text-2xl font-bold ${
-                          kpiStats.needReviewCount > 0 ? "text-amber-600" : "text-emerald-600"
-                        }`}
-                      >
-                        {kpiStats.needReviewCount}
-                      </div>
-                    </div>
-                    <div className="rounded-xl border border-slate-100 bg-slate-50/70 p-3.5">
-                      <div className="text-xs font-medium text-slate-500">Belum Kumpul</div>
-                      <div className="mt-1 text-2xl font-bold text-slate-700">
-                        {missingStudents.length}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Navigasi Tab */}
-                  <div className="mt-5 flex flex-wrap gap-2 border-t border-slate-100 pt-4">
+                    )}
                     <button
                       type="button"
-                      onClick={() => setActiveTab("overview")}
-                      className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
-                        activeTab === "overview"
-                          ? "bg-slate-900 text-white"
-                          : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                      }`}
+                      onClick={() => setShowCreateModal(true)}
+                      className="inline-flex items-center gap-2 rounded-xl bg-white/10 px-4 py-2.5 text-xs font-semibold text-white ring-1 ring-white/25 backdrop-blur-xs transition hover:bg-white/20"
                     >
-                      <ScanLine className="h-3.5 w-3.5" />
-                      Batch Upload LJK, Soal & Rekap Kelas
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!activeSubmission}
-                      onClick={() => setActiveTab("detail")}
-                      className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition disabled:opacity-40 ${
-                        activeTab === "detail"
-                          ? "bg-slate-900 text-white"
-                          : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                      }`}
-                    >
-                      <Sparkles className="h-3.5 w-3.5" />
-                      Overlay, Pencocokan Siswa & Analisis AI
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab("analysis")}
-                      className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
-                        activeTab === "analysis"
-                          ? "bg-slate-900 text-white"
-                          : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                      }`}
-                    >
-                      <BarChart3 className="h-3.5 w-3.5" />
-                      Analisis Butir Soal
+                      <Plus className="h-4 w-4" />
+                      Buat Paket Ujian Baru
                     </button>
                   </div>
                 </div>
+              </div>
 
-                {/* TAB 1: BATCH UPLOAD LJK, LEMBAR SOAL REFERENSI & DAFTAR HASIL */}
-                {activeTab === "overview" && (
-                  <div className="space-y-6">
-                    <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
-                      {/* Card Batch Upload LJK Otomatis */}
-                      <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
-                        <h2 className="mb-1 flex items-center gap-2 text-sm font-bold text-slate-900">
-                          <Upload className="h-4 w-4 text-indigo-600" />
-                          Upload Lembar Jawaban (1 atau Banyak Sekaligus)
-                        </h2>
-                        <p className="mb-4 text-xs text-slate-500">
-                          Pilih banyak foto LJK atau 1 PDF hasil scan kelas. Nama siswa pada kertas
-                          akan dicocokkan otomatis ke Database Siswa ({students.length} siswa).
-                        </p>
-                        <form onSubmit={handleBatchUploadOmr} className="space-y-3">
-                          <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-200 bg-slate-50/60 px-4 py-7 text-center transition hover:border-indigo-400 hover:bg-indigo-50/30">
-                            <ScanLine className="mb-2 h-7 w-7 text-indigo-500" />
-                            <span className="text-xs font-semibold text-slate-800">
-                              {batchFiles.length > 0
-                                ? `${batchFiles.length} berkas dipilih (${batchFiles
-                                    .map((f) => f.name)
-                                    .slice(0, 2)
-                                    .join(", ")}${batchFiles.length > 2 ? "..." : ""})`
-                                : "Klik untuk pilih foto LJK (PNG/JPG) atau PDF Scan Kelas"}
-                            </span>
-                            <span className="mt-1 text-[11px] text-slate-500">
-                              Bisa pilih puluhan file sekaligus tanpa perlu mengetik nama siswa
-                            </span>
-                            <input
-                              required
-                              multiple
-                              type="file"
-                              accept=".pdf,image/png,image/jpeg,image/webp"
-                              onChange={(e) =>
-                                setBatchFiles(Array.from(e.target.files ?? []))
-                              }
-                              className="hidden"
-                            />
-                          </label>
-                          <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-xs">
-                            <span className="font-medium text-slate-600">Mode Halaman PDF:</span>
-                            <select
-                              value={pdfMode}
-                              onChange={(e) =>
-                                setPdfMode(e.target.value as "auto" | "per_file" | "per_page")
-                              }
-                              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800 focus:border-indigo-500 focus:outline-none"
-                            >
-                              <option value="auto">
-                                Otomatis (Bolak-Balik untuk Ujian Uraian)
-                              </option>
-                              <option value="per_file">
-                                1 File PDF = 1 Siswa (Bolak-Balik / Multi-Hal)
-                              </option>
-                              <option value="per_page">
-                                1 Halaman PDF = 1 Siswa (Scan Massal)
-                              </option>
-                            </select>
-                          </div>
-                          <button
-                            type="submit"
-                            disabled={loading || batchFiles.length === 0}
-                            className="w-full rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:opacity-50"
+              {/* 4 Kartu KPI Utama */}
+              <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+                <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs">
+                  <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+                    <span>Paket Ujian</span>
+                    <span className="rounded-lg bg-indigo-50 p-2 text-indigo-600">
+                      <Layers className="h-4 w-4" />
+                    </span>
+                  </div>
+                  <div className="mt-2 text-2xl font-extrabold text-slate-900">{exams.length}</div>
+                  <div className="mt-1 text-[11px] text-slate-500">
+                    Siap dikoreksi dengan skala 0–100
+                  </div>
+                </div>
+
+                <div
+                  onClick={() => setShowStudentModal(true)}
+                  className="cursor-pointer rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs transition hover:border-emerald-300"
+                >
+                  <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+                    <span>Database Siswa</span>
+                    <span className="rounded-lg bg-emerald-50 p-2 text-emerald-600">
+                      <Users className="h-4 w-4" />
+                    </span>
+                  </div>
+                  <div className="mt-2 text-2xl font-extrabold text-slate-900">
+                    {students.length}
+                  </div>
+                  <div className="mt-1 text-[11px] text-emerald-700">
+                    {classes.length} rombel terdaftar • Klik kelola →
+                  </div>
+                </div>
+
+                <div
+                  onClick={() => setShowSubjectModal(true)}
+                  className="cursor-pointer rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs transition hover:border-indigo-300"
+                >
+                  <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+                    <span>Mapel & Kitab</span>
+                    <span className="rounded-lg bg-blue-50 p-2 text-blue-600">
+                      <BookMarked className="h-4 w-4" />
+                    </span>
+                  </div>
+                  <div className="mt-2 text-2xl font-extrabold text-slate-900">
+                    {subjects.length}
+                  </div>
+                  <div className="mt-1 text-[11px] text-indigo-700">
+                    Umum & Bahasa Arab • Klik kelola →
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs">
+                  <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+                    <span>Rata-Rata Ujian Aktif</span>
+                    <span className="rounded-lg bg-amber-50 p-2 text-amber-600">
+                      <BarChart3 className="h-4 w-4" />
+                    </span>
+                  </div>
+                  <div className="mt-2 flex items-baseline gap-1">
+                    <span className="text-2xl font-extrabold text-indigo-700">
+                      {kpiStats.avgPct.replace(".", ",")}
+                    </span>
+                    <span className="text-xs font-semibold text-slate-400">/ 100</span>
+                  </div>
+                  <div className="mt-1 truncate text-[11px] text-slate-500">
+                    {selectedExam
+                      ? `${selectedExam.title} (${kpiStats.totalSubs} lembar)`
+                      : "Pilih ujian untuk lihat statistik"}
+                  </div>
+                </div>
+              </div>
+
+              {/* Katalog Paket Ujian & Distribusi Predikat */}
+              <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+                <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs lg:col-span-8">
+                  <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h2 className="text-sm font-bold text-slate-900">
+                        Daftar Paket Ujian ({filteredExams.length})
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        Klik salah satu ujian untuk langsung membuka Studio Koreksi Cepat
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-3 top-2 h-3.5 w-3.5 text-slate-400" />
+                        <input
+                          value={searchExam}
+                          onChange={(e) => setSearchExam(e.target.value)}
+                          placeholder="Cari judul / mapel / kelas..."
+                          className="w-52 rounded-xl border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs focus:border-indigo-500 focus:bg-white focus:outline-none"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowCreateModal(true)}
+                        className="inline-flex items-center gap-1 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        Baru
+                      </button>
+                    </div>
+                  </div>
+
+                  {filteredExams.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-slate-200 py-12 text-center text-xs text-slate-500">
+                      Belum ada paket ujian yang cocok. Klik tombol <strong>+ Baru</strong> untuk
+                      membuat paket ujian pertama Anda.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      {filteredExams.map((exam) => {
+                        const isSelected = exam.id === selectedExamId;
+                        return (
+                          <div
+                            key={exam.id}
+                            className={`group relative flex flex-col justify-between rounded-xl border p-4 transition ${
+                              isSelected
+                                ? "border-indigo-500 bg-indigo-50/40 ring-1 ring-indigo-500/20"
+                                : "border-slate-200/80 bg-white hover:border-indigo-300 hover:shadow-xs"
+                            }`}
                           >
-                            {loading
-                              ? "Sedang Mengoreksi & Mencocokkan Siswa..."
-                              : `Koreksi Otomatis ${batchFiles.length > 0 ? `(${batchFiles.length} Berkas)` : ""}`}
-                          </button>
-                        </form>
+                            <div>
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {exam.subject && (
+                                    <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700">
+                                      {exam.subject}
+                                    </span>
+                                  )}
+                                  {exam.target_class && (
+                                    <span className="rounded-md bg-indigo-100/80 px-2 py-0.5 text-[10px] font-bold text-indigo-800">
+                                      Kls {exam.target_class}
+                                    </span>
+                                  )}
+                                  {exam.arabic_mode !== "standard" && (
+                                    <span className="rounded-md bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                                      Arab
+                                    </span>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  title="Hapus paket ujian"
+                                  onClick={() => void handleDeleteExam(exam)}
+                                  className="rounded-lg p-1 text-slate-300 transition hover:bg-red-50 hover:text-red-600"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+
+                              <h3 className="mt-2 text-sm font-bold text-slate-900">
+                                {exam.title}
+                              </h3>
+                              <p className="mt-0.5 text-[11px] text-slate-500">
+                                {exam.total_questions} Soal ({exam.mc_count} PG
+                                {exam.short_answer_count > 0
+                                  ? ` • ${exam.short_answer_count} Isian`
+                                  : ""}
+                                {exam.essay_count > 0 ? ` • ${exam.essay_count} Esai` : ""}) •{" "}
+                                {exam.grading_mode === "ai_vision" ? "AI Vision" : "OMR + AI"}
+                              </p>
+                            </div>
+
+                            <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3">
+                              <span className="text-[11px] font-medium text-slate-500">
+                                {exam.question_sheet_path
+                                  ? "Soal Referensi Siap"
+                                  : "Tanpa Lampiran Soal"}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedExamId(exam.id);
+                                  setStudioSection("grading");
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-[11px] font-semibold text-white transition hover:bg-indigo-600"
+                              >
+                                Buka Studio →
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Panel Kanan: Sebaran Predikat Ujian Aktif */}
+                <div className="space-y-4 lg:col-span-4">
+                  <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Sebaran Predikat Nilai (0–100)
+                    </h3>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      {selectedExam ? selectedExam.title : "Belum ada ujian dipilih"}
+                    </p>
+
+                    <div className="mt-4 space-y-3">
+                      {[
+                        {
+                          key: "A" as const,
+                          label: "A • Sangat Baik (85–100)",
+                          color: "bg-emerald-500",
+                        },
+                        {
+                          key: "B" as const,
+                          label: "B • Baik (75–84,9)",
+                          color: "bg-indigo-500",
+                        },
+                        {
+                          key: "C" as const,
+                          label: "C • Cukup (65–74,9)",
+                          color: "bg-amber-500",
+                        },
+                        {
+                          key: "D" as const,
+                          label: "D • Perlu Bimbingan (<65)",
+                          color: "bg-red-500",
+                        },
+                      ].map((row) => {
+                        const count = kpiStats.gradeCounts[row.key];
+                        const pct =
+                          kpiStats.totalSubs > 0
+                            ? Math.round((count / kpiStats.totalSubs) * 100)
+                            : 0;
+                        return (
+                          <div key={row.key}>
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-medium text-slate-700">{row.label}</span>
+                              <span className="font-bold text-slate-900">
+                                {count} siswa ({pct}%)
+                              </span>
+                            </div>
+                            <div className="mt-1 h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                              <div
+                                className={`h-full rounded-full ${row.color}`}
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+                    <h3 className="text-sm font-bold text-slate-900">Standar Rubrik Paket A</h3>
+                    <ul className="mt-2.5 space-y-2 text-xs text-slate-600">
+                      <li className="flex items-center justify-between rounded-lg bg-slate-50 px-3 py-2">
+                        <span>Pilihan Ganda (30 soal)</span>
+                        <strong className="text-slate-900">@ 2 poin = 60</strong>
+                      </li>
+                      <li className="flex items-center justify-between rounded-lg bg-slate-50 px-3 py-2">
+                        <span>Isian Singkat (5 soal)</span>
+                        <strong className="text-slate-900">@ 3 poin = 15</strong>
+                      </li>
+                      <li className="flex items-center justify-between rounded-lg bg-slate-50 px-3 py-2">
+                        <span>Esai / Uraian (5 soal)</span>
+                        <strong className="text-slate-900">@ 5 poin = 25</strong>
+                      </li>
+                    </ul>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ===================================================================== */}
+          {/* MODE 2: STUDIO KOREKSI CEPAT (GRADESCOPE WIDE WORKSPACE)              */}
+          {/* ===================================================================== */}
+          {studioSection === "grading" && (
+            <>
+              {selectedExam ? (
+                <div className="space-y-4">
+                  {/* STUDIO SUB-HEADER: RINGKASAN UJIAN + 3 TAB WORKSPACE */}
+                  <div className="flex flex-col justify-between gap-4 rounded-2xl border border-slate-200/80 bg-white px-5 py-4 shadow-xs xl:flex-row xl:items-center">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h1 className="text-base font-extrabold text-slate-900 sm:text-lg">
+                            {selectedExam.title}
+                          </h1>
+                          {selectedExam.subject && (
+                            <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-700">
+                              {selectedExam.subject}
+                            </span>
+                          )}
+                          {selectedExam.target_class && (
+                            <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-xs font-bold text-indigo-700">
+                              Kelas {selectedExam.target_class}
+                            </span>
+                          )}
+                          <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-xs font-semibold text-emerald-800">
+                            {selectedExam.total_questions} Soal ({selectedExam.mc_count} PG
+                            {selectedExam.short_answer_count > 0
+                              ? ` • ${selectedExam.short_answer_count} Isian`
+                              : ""}
+                            {selectedExam.essay_count > 0
+                              ? ` • ${selectedExam.essay_count} Esai`
+                              : ""}
+                            )
+                          </span>
+                        </div>
                       </div>
 
-                      {/* Card Referensi Lembar Soal untuk AI */}
-                      <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
-                        <div className="mb-1 flex items-center justify-between">
-                          <h2 className="flex items-center gap-2 text-sm font-bold text-slate-900">
-                            <BookOpen className="h-4 w-4 text-emerald-600" />
-                            Lembar Soal Referensi (PDF / Gambar)
-                          </h2>
-                          {selectedExam.question_sheet_path && (
-                            <a
-                              href={api.questionSheetUrl(selectedExam.id)}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="text-xs font-semibold text-emerald-700 hover:underline"
-                            >
-                              Buka Soal
-                            </a>
-                          )}
-                        </div>
-                        <p className="mb-4 text-xs text-slate-500">
-                          Unggah PDF atau foto naskah soal Anda agar AI memetakan materi tiap nomor
-                          secara otomatis.
-                        </p>
-                        <form onSubmit={handleUploadQuestionSheet} className="space-y-3">
-                          <label className="flex cursor-pointer items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 hover:border-emerald-400">
-                            <span className="truncate">
-                              {questionSheetFile
-                                ? questionSheetFile.name
-                                : selectedExam.question_sheet_path
-                                  ? "Ganti berkas lembar soal tersimpan..."
-                                  : "Pilih berkas soal (PDF / PNG / JPG)"}
-                            </span>
-                            <span className="ml-2 rounded-lg bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 shadow-xs">
-                              Browse
-                            </span>
-                            <input
-                              type="file"
-                              accept=".pdf,.png,.jpg,.jpeg,.webp,.txt"
-                              onChange={(e) =>
-                                setQuestionSheetFile(e.target.files?.[0] ?? null)
-                              }
-                              className="hidden"
-                            />
-                          </label>
-                          <textarea
-                            rows={3}
-                            value={questionSheetNotes}
-                            onChange={(e) => setQuestionSheetNotes(e.target.value)}
-                            placeholder="Teks soal dari PDF akan terisi otomatis, atau tambahkan catatan topik per nomor di sini..."
-                            className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs focus:border-emerald-500 focus:outline-none"
-                          />
+                      {/* Mini KPI Pills */}
+                      <div className="flex flex-wrap items-center gap-2 border-l border-slate-200 pl-3 text-xs">
+                        <span className="rounded-lg bg-slate-100 px-2.5 py-1 font-semibold text-slate-700">
+                          Dikoreksi: <strong>{kpiStats.totalSubs}</strong>
+                        </span>
+                        <span className="rounded-lg bg-indigo-50 px-2.5 py-1 font-semibold text-indigo-800">
+                          Rata-Rata: <strong>{kpiStats.avgPct.replace(".", ",")}</strong> / 100
+                        </span>
+                        <span
+                          className={`rounded-lg px-2.5 py-1 font-semibold ${
+                            kpiStats.needReviewCount > 0
+                              ? "bg-amber-100 text-amber-900"
+                              : "bg-emerald-50 text-emerald-800"
+                          }`}
+                        >
+                          Perlu Cek: <strong>{kpiStats.needReviewCount}</strong>
+                        </span>
+                        {missingStudents.length > 0 && (
                           <button
-                            type="submit"
-                            disabled={loading}
-                            className="w-full rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-50"
+                            type="button"
+                            onClick={() => {
+                              setActiveTab("overview");
+                              setShowMissingPanel((prev) => !prev);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 font-semibold text-slate-700 hover:bg-slate-200"
                           >
-                            {loading ? "Menyimpan..." : "Simpan Referensi Soal"}
+                            Belum Kumpul: <strong>{missingStudents.length}</strong>
+                            {showMissingPanel ? (
+                              <ChevronUp className="h-3 w-3" />
+                            ) : (
+                              <ChevronDown className="h-3 w-3" />
+                            )}
                           </button>
-                        </form>
+                        )}
                       </div>
                     </div>
 
-                    {/* Daftar Siswa Belum Mengumpulkan */}
-                    {missingStudents.length > 0 && (
-                      <div className="rounded-2xl border border-amber-200/80 bg-amber-50/50 p-4">
-                        <div className="mb-2 text-xs font-bold text-amber-900">
-                          Siswa Terdaftar yang Belum Mengumpulkan ({missingStudents.length}):
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {missingStudents.slice(0, 25).map((stu) => (
-                            <span
-                              key={stu.id}
-                              className="rounded-lg border border-amber-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700"
-                            >
-                              {stu.full_name}
-                              {stu.class_name ? ` (${stu.class_name})` : ""}
-                            </span>
-                          ))}
-                          {missingStudents.length > 25 && (
-                            <span className="px-2 py-1 text-xs text-amber-800">
-                              +{missingStudents.length - 25} lainnya
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    )}
+                    {/* Mode Tabs Studio */}
+                    <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-slate-100 p-1">
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab("overview")}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                          activeTab === "overview"
+                            ? "bg-slate-950 text-white shadow-xs"
+                            : "text-slate-600 hover:text-slate-900"
+                        }`}
+                      >
+                        <Upload className="h-3.5 w-3.5" />
+                        Upload & Rekap ({submissions.length})
+                      </button>
 
-                    {/* Tabel Hasil Koreksi */}
-                    <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
-                      <h2 className="mb-4 flex items-center gap-2 text-sm font-bold text-slate-900">
-                        <FileCheck2 className="h-4 w-4 text-indigo-600" />
-                        Rekap Nilai Lembar Jawaban ({submissions.length} lembar)
-                      </h2>
-                      {submissions.length === 0 ? (
-                        <div className="rounded-xl border border-dashed border-slate-200 py-10 text-center text-sm text-slate-500">
-                          Belum ada lembar jawaban yang diunggah pada ujian ini.
+                      <button
+                        type="button"
+                        disabled={!activeSubmission && submissions.length === 0}
+                        onClick={() => {
+                          if (!activeSubmission && submissions.length > 0) {
+                            void handleSelectSubmission(submissions[0].id);
+                          } else {
+                            setActiveTab("detail");
+                          }
+                        }}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition disabled:opacity-40 ${
+                          activeTab === "detail"
+                            ? "bg-slate-950 text-white shadow-xs"
+                            : "text-slate-600 hover:text-slate-900"
+                        }`}
+                      >
+                        <Eye className="h-3.5 w-3.5 text-emerald-400" />
+                        Periksa Lembar & Esai
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab("analysis")}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                          activeTab === "analysis"
+                            ? "bg-slate-950 text-white shadow-xs"
+                            : "text-slate-600 hover:text-slate-900"
+                        }`}
+                      >
+                        <BarChart3 className="h-3.5 w-3.5" />
+                        Analisis Soal
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* ================================================================= */}
+                  {/* TAB 1: UPLOAD SCAN & REKAP NILAI KELAS                            */}
+                  {/* ================================================================= */}
+                  {activeTab === "overview" && (
+                    <div className="space-y-5">
+                      {/* Panel Siswa Belum Mengumpulkan (Collapsible) */}
+                      {showMissingPanel && missingStudents.length > 0 && (
+                        <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-4">
+                          <div className="mb-2 flex items-center justify-between">
+                            <span className="text-xs font-bold text-amber-950">
+                              Siswa Terdaftar yang Belum Mengumpulkan ({missingStudents.length}):
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setShowMissingPanel(false)}
+                              className="text-xs font-semibold text-amber-800 hover:underline"
+                            >
+                              Tutup
+                            </button>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {missingStudents.map((stu) => (
+                              <span
+                                key={stu.id}
+                                className="rounded-lg border border-amber-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700"
+                              >
+                                {stu.full_name}
+                                {stu.class_name ? ` (${stu.class_name})` : ""}
+                              </span>
+                            ))}
+                          </div>
                         </div>
-                      ) : (
-                        <div className="overflow-x-auto">
-                          <table className="w-full text-left text-sm">
-                            <thead className="border-b border-slate-200 text-xs uppercase text-slate-500">
-                              <tr>
-                                <th className="py-2.5 pr-4">Siswa & Pencocokan DB</th>
-                                <th className="py-2.5 pr-4">Nilai Akhir (0–100)</th>
-                                <th className="py-2.5 pr-4">B / S / K</th>
-                                <th className="py-2.5 pr-4">Status</th>
-                                <th className="py-2.5 text-right">Aksi</th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-100">
-                              {submissions.map((sub) => (
-                                <tr key={sub.id} className="transition hover:bg-slate-50/80">
-                                  <td className="py-3 pr-4">
-                                    <div className="flex items-center gap-1.5 font-semibold text-slate-900">
-                                      <span>{sub.student_name}</span>
-                                      {sub.student_id ? (
-                                        <span className="inline-flex items-center gap-0.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700">
-                                          <UserCheck className="h-3 w-3" />
-                                          DB
-                                        </span>
-                                      ) : (
-                                        <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
-                                          Belum Taut DB
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="text-xs text-slate-500">
-                                      {sub.student_identifier ? `NIS: ${sub.student_identifier}` : "Tanpa NIS"}
-                                      {sub.class_name ? ` • ${sub.class_name}` : ""}
-                                    </div>
-                                  </td>
-                                  <td className="py-3 pr-4">
-                                    {(() => {
-                                      const pred = getScorePredicate(sub.percentage);
-                                      return (
-                                        <div>
+                      )}
+
+                      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+                        {/* Kolom Kiri (4/12): Dropzone Upload LJK + Referensi Soal */}
+                        <div className="space-y-5 lg:col-span-4">
+                          {/* Card Upload LJK / CamScanner */}
+                          <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+                            <h2 className="mb-1 flex items-center gap-2 text-sm font-bold text-slate-900">
+                              <Upload className="h-4 w-4 text-indigo-600" />
+                              Unggah Lembar Jawaban Siswa
+                            </h2>
+                            <p className="mb-3.5 text-xs text-slate-500">
+                              Unggah foto LJK atau PDF CamScanner. Nama siswa otomatis dicocokkan ke
+                              database{selectedExam?.target_class
+                                ? ` kelas ${selectedExam.target_class}`
+                                : ""}{" "}
+                              ({examClassStudents.length} siswa).
+                            </p>
+                            <form onSubmit={handleBatchUploadOmr} className="space-y-3">
+                              <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-200 bg-slate-50/70 px-4 py-6 text-center transition hover:border-indigo-400 hover:bg-indigo-50/30">
+                                <ScanLine className="mb-2 h-7 w-7 text-indigo-600" />
+                                <span className="text-xs font-semibold text-slate-800">
+                                  {batchFiles.length > 0
+                                    ? `${batchFiles.length} berkas siap dikoreksi (${batchFiles
+                                        .map((f) => f.name)
+                                        .slice(0, 2)
+                                        .join(", ")}${batchFiles.length > 2 ? "..." : ""})`
+                                    : "Klik pilih Foto LJK / PDF Scan Kelas"}
+                                </span>
+                                <span className="mt-1 text-[11px] text-slate-500">
+                                  Mendukung PNG, JPG, WebP, dan PDF multi-halaman
+                                </span>
+                                <input
+                                  required
+                                  multiple
+                                  type="file"
+                                  accept=".pdf,image/png,image/jpeg,image/webp"
+                                  onChange={(e) =>
+                                    setBatchFiles(Array.from(e.target.files ?? []))
+                                  }
+                                  className="hidden"
+                                />
+                              </label>
+
+                              <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50 px-3 py-2 text-xs">
+                                <span className="font-medium text-slate-600">Pengelompokan:</span>
+                                <select
+                                  value={pdfMode}
+                                  onChange={(e) =>
+                                    setPdfMode(
+                                      e.target.value as
+                                        | "auto"
+                                        | "single_student"
+                                        | "per_2_pages"
+                                        | "per_file"
+                                        | "per_page",
+                                    )
+                                  }
+                                  className="max-w-52 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-800 focus:border-indigo-500 focus:outline-none"
+                                >
+                                  <option value="auto">
+                                    Otomatis (2–4 Hal/Foto = 1 Siswa)
+                                  </option>
+                                  <option value="single_student">
+                                    Semua Foto/File Dipilih = 1 Siswa
+                                  </option>
+                                  <option value="per_2_pages">
+                                    Setiap 2 Halaman/Foto = 1 Siswa
+                                  </option>
+                                  <option value="per_file">1 File PDF = 1 Siswa (Multi-Hal)</option>
+                                  <option value="per_page">1 Halaman/Foto = 1 Siswa</option>
+                                </select>
+                              </div>
+
+                              <button
+                                type="submit"
+                                disabled={loading || batchFiles.length === 0}
+                                className="w-full rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white shadow-xs transition hover:bg-indigo-700 disabled:opacity-50"
+                              >
+                                {loading
+                                  ? (uploadProgress ?? "Sedang Mengoreksi & Mencocokkan Siswa...")
+                                  : `Mulai Koreksi Otomatis ${
+                                      batchFiles.length > 0 ? `(${batchFiles.length} Berkas)` : ""
+                                    }`}
+                              </button>
+                            </form>
+                          </div>
+
+                          {/* Card Lembar Soal Referensi */}
+                          <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+                            <div className="mb-1 flex items-center justify-between">
+                              <h2 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                                <BookOpen className="h-4 w-4 text-emerald-600" />
+                                Naskah Soal Referensi AI
+                              </h2>
+                              {selectedExam.question_sheet_path && (
+                                <a
+                                  href={api.questionSheetUrl(selectedExam.id)}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="text-xs font-semibold text-emerald-700 hover:underline"
+                                >
+                                  Lihat Soal ↗
+                                </a>
+                              )}
+                            </div>
+                            <p className="mb-3 text-xs text-slate-500">
+                              Lampirkan PDF/foto soal agar AI menilai isian & esai sesuai konteks
+                              pertanyaan.
+                            </p>
+                            <form onSubmit={handleUploadQuestionSheet} className="space-y-2.5">
+                              <label className="flex cursor-pointer items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 hover:border-emerald-400">
+                                <span className="truncate">
+                                  {questionSheetFile
+                                    ? questionSheetFile.name
+                                    : selectedExam.question_sheet_path
+                                      ? "Ganti berkas soal tersimpan..."
+                                      : "Pilih PDF / Foto Soal..."}
+                                </span>
+                                <span className="ml-2 rounded-lg bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 shadow-2xs">
+                                  Browse
+                                </span>
+                                <input
+                                  type="file"
+                                  accept=".pdf,.png,.jpg,.jpeg,.webp,.txt"
+                                  onChange={(e) =>
+                                    setQuestionSheetFile(e.target.files?.[0] ?? null)
+                                  }
+                                  className="hidden"
+                                />
+                              </label>
+                              <textarea
+                                rows={3}
+                                value={questionSheetNotes}
+                                onChange={(e) => setQuestionSheetNotes(e.target.value)}
+                                placeholder="Teks soal dari PDF otomatis terisi di sini, atau tambahkan pedoman rubrik..."
+                                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs focus:border-emerald-500 focus:outline-none"
+                              />
+                              <button
+                                type="submit"
+                                disabled={loading}
+                                className="w-full rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-emerald-700 disabled:opacity-50"
+                              >
+                                {loading ? "Menyimpan..." : "Simpan Referensi Soal"}
+                              </button>
+                            </form>
+                          </div>
+                        </div>
+
+                        {/* Kolom Kanan (8/12): Tabel Rekap Nilai Kelas Lebar */}
+                        <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs lg:col-span-8">
+                          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                            <div>
+                              <h2 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                                <FileCheck2 className="h-4 w-4 text-indigo-600" />
+                                Rekap Nilai Kelas ({filteredSubmissions.length} dari{" "}
+                                {submissions.length} lembar)
+                              </h2>
+                              <p className="text-xs text-slate-500">
+                                Klik baris siswa untuk membuka pemeriksaan layar belah (lembar +
+                                esai)
+                              </p>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2">
+                              <div className="relative">
+                                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+                                <input
+                                  value={searchSubmission}
+                                  onChange={(e) => setSearchSubmission(e.target.value)}
+                                  placeholder="Cari nama / NIS..."
+                                  className="w-44 rounded-xl border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs focus:border-indigo-500 focus:bg-white focus:outline-none"
+                                />
+                              </div>
+
+                              <div className="inline-flex rounded-xl bg-slate-100 p-0.5 text-xs">
+                                <button
+                                  type="button"
+                                  onClick={() => setSubmissionFilter("all")}
+                                  className={`rounded-lg px-2.5 py-1 font-semibold ${
+                                    submissionFilter === "all"
+                                      ? "bg-white text-slate-900 shadow-2xs"
+                                      : "text-slate-600"
+                                  }`}
+                                >
+                                  Semua
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setSubmissionFilter("review")}
+                                  className={`rounded-lg px-2.5 py-1 font-semibold ${
+                                    submissionFilter === "review"
+                                      ? "bg-amber-500 text-white shadow-2xs"
+                                      : "text-slate-600"
+                                  }`}
+                                >
+                                  Perlu Cek ({kpiStats.needReviewCount})
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+
+                          {filteredSubmissions.length === 0 ? (
+                            <div className="rounded-xl border border-dashed border-slate-200 py-16 text-center text-xs text-slate-500">
+                              {submissions.length === 0
+                                ? "Belum ada lembar jawaban diunggah pada paket ujian ini."
+                                : "Tidak ada lembar jawaban yang sesuai dengan filter pencarian."}
+                            </div>
+                          ) : (
+                            <div className="overflow-x-auto">
+                              <table className="w-full text-left text-sm">
+                                <thead className="border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                                  <tr>
+                                    <th className="py-2.5 pr-4">Siswa & Pencocokan DB</th>
+                                    <th className="py-2.5 pr-4">Nilai Akhir (0–100)</th>
+                                    <th className="py-2.5 pr-4">B / S / K</th>
+                                    <th className="py-2.5 pr-4">Status</th>
+                                    <th className="py-2.5 text-right">Studio</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                  {filteredSubmissions.map((sub) => {
+                                    const pred = getScorePredicate(sub.percentage);
+                                    return (
+                                      <tr
+                                        key={sub.id}
+                                        onClick={() => void handleSelectSubmission(sub.id)}
+                                        className="cursor-pointer transition hover:bg-indigo-50/40"
+                                      >
+                                        <td className="py-3.5 pr-4">
+                                          <div className="flex items-center gap-1.5 font-bold text-slate-900">
+                                            <span>{sub.student_name}</span>
+                                            {sub.student_id ? (
+                                              <span className="inline-flex items-center gap-0.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                                                <UserCheck className="h-3 w-3" />
+                                                DB
+                                              </span>
+                                            ) : (
+                                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                                                Belum Taut DB
+                                              </span>
+                                            )}
+                                          </div>
+                                          <div className="text-xs text-slate-500">
+                                            {sub.student_identifier
+                                              ? `NIS/ID: ${sub.student_identifier}`
+                                              : "Tanpa NIS"}
+                                            {sub.class_name ? ` • Kelas ${sub.class_name}` : ""}
+                                          </div>
+                                        </td>
+
+                                        <td className="py-3.5 pr-4">
                                           <div className="flex items-baseline gap-2">
                                             <span className="text-lg font-extrabold text-slate-900">
                                               {formatScore100(sub.percentage)}
@@ -1184,477 +1798,632 @@ export default function HomePage() {
                                                     ? "bg-amber-500"
                                                     : "bg-red-500"
                                               }`}
-                                              style={{ width: `${Math.min(100, sub.percentage)}%` }}
+                                              style={{
+                                                width: `${Math.min(100, sub.percentage)}%`,
+                                              }}
                                             />
                                           </div>
-                                        </div>
-                                      );
-                                    })()}
-                                  </td>
-                                  <td className="py-3 pr-4 text-xs font-medium text-slate-600">
-                                    <span className="text-emerald-700">{sub.correct_count}</span> /{" "}
-                                    <span className="text-red-600">{sub.wrong_count}</span> /{" "}
-                                    <span className="text-slate-500">{sub.blank_count}</span>
-                                  </td>
-                                  <td className="py-3 pr-4">
-                                    <span
-                                      className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                                        sub.needs_review
-                                          ? "bg-amber-100 text-amber-800"
-                                          : sub.status === "reviewed"
-                                            ? "bg-indigo-100 text-indigo-800"
-                                            : "bg-emerald-100 text-emerald-800"
-                                      }`}
-                                    >
-                                      {sub.needs_review
-                                        ? "Perlu Cek"
-                                        : sub.status === "reviewed"
-                                          ? "Terverifikasi"
-                                          : "Selesai"}
-                                    </span>
-                                  </td>
-                                  <td className="py-3 text-right">
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleSelectSubmission(sub.id)}
-                                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:border-indigo-300 hover:text-indigo-700"
-                                    >
-                                      <Eye className="h-3.5 w-3.5" />
-                                      Detail & Cek
-                                    </button>
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
+                                        </td>
 
-                {/* TAB 2: DETAIL OVERLAY, PENCOCOKAN SISWA & ANALISIS AI */}
-                {activeTab === "detail" && activeSubmission && (
-                  <div className="space-y-6">
-                    {/* Panel Analisis AI */}
-                    <div className="rounded-2xl border border-indigo-200/80 bg-gradient-to-br from-indigo-50/70 via-white to-blue-50/50 p-5 shadow-sm">
-                      <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                        <div className="flex items-center gap-2.5">
-                          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white">
-                            <Sparkles className="h-4 w-4" />
-                          </div>
-                          <div>
-                            <h3 className="text-sm font-bold text-slate-900">
-                              Analisis AI Lembar Jawaban — {activeSubmission.student_name}
-                            </h3>
-                            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                              <span>
-                                Provider:{" "}
-                                <strong className="text-indigo-700">
-                                  {aiData?.provider_used ?? "local_diagnostic"}
-                                </strong>
-                              </span>
-                              <span>•</span>
-                              <span>
-                                Referensi Soal:{" "}
-                                <strong>
-                                  {aiData?.has_question_sheet_ref ? "Terlampir" : "Belum ada"}
-                                </strong>
-                              </span>
+                                        <td className="py-3.5 pr-4 text-xs font-semibold">
+                                          <span className="text-emerald-700">
+                                            {sub.correct_count}
+                                          </span>{" "}
+                                          /{" "}
+                                          <span className="text-red-600">{sub.wrong_count}</span> /{" "}
+                                          <span className="text-slate-400">{sub.blank_count}</span>
+                                        </td>
+
+                                        <td className="py-3.5 pr-4">
+                                          <span
+                                            className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                                              sub.needs_review
+                                                ? "bg-amber-100 text-amber-800"
+                                                : sub.status === "reviewed"
+                                                  ? "bg-indigo-100 text-indigo-800"
+                                                  : "bg-emerald-100 text-emerald-800"
+                                            }`}
+                                          >
+                                            {sub.needs_review
+                                              ? "Perlu Cek"
+                                              : sub.status === "reviewed"
+                                                ? "Terverifikasi"
+                                                : "Selesai"}
+                                          </span>
+                                        </td>
+
+                                        <td className="py-3.5 text-right">
+                                          <button
+                                            type="button"
+                                            onClick={(ev) => {
+                                              ev.stopPropagation();
+                                              void handleSelectSubmission(sub.id);
+                                            }}
+                                            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-600"
+                                          >
+                                            <Eye className="h-3.5 w-3.5" />
+                                            Periksa
+                                          </button>
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
                             </div>
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap gap-2">
-                          <button
-                            type="button"
-                            onClick={() => void handleRegradeWithAi()}
-                            disabled={aiLoading}
-                            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300 bg-white px-3.5 py-2 text-xs font-semibold text-indigo-700 shadow-xs transition hover:bg-indigo-50 disabled:opacity-50"
-                          >
-                            <Sparkles className="h-3.5 w-3.5" />
-                            {aiLoading ? "Memproses..." : "Koreksi Semua Butir via AI"}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleRunAiAnalysis()}
-                            disabled={aiLoading}
-                            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-700 disabled:opacity-50"
-                          >
-                            <Sparkles className="h-3.5 w-3.5" />
-                            {aiLoading ? "Menganalisis..." : "Analisis Diagnostik AI"}
-                          </button>
+                          )}
                         </div>
                       </div>
-
-                      {aiData && (
-                        <div className="space-y-3 text-xs">
-                          <div className="rounded-xl border border-indigo-100 bg-white p-3.5">
-                            <div className="mb-1 flex items-center justify-between">
-                              <span className="font-semibold text-slate-700">
-                                Ringkasan Evaluasi
-                              </span>
-                              <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[11px] font-bold text-indigo-700">
-                                {aiData.mastery_level}
-                              </span>
-                            </div>
-                            <p className="leading-relaxed text-slate-700">{aiData.summary}</p>
-                            {aiData.fallback_reason && (
-                              <p className="mt-1.5 text-[11px] text-amber-700">
-                                Catatan: {aiData.fallback_reason}
-                              </p>
-                            )}
-                          </div>
-
-                          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-                            <div className="rounded-xl border border-emerald-100 bg-white p-3">
-                              <div className="mb-1 font-bold text-emerald-700">Kekuatan</div>
-                              <ul className="list-disc space-y-1 pl-4 text-slate-600">
-                                {aiData.strengths.map((s, idx) => (
-                                  <li key={idx}>{s}</li>
-                                ))}
-                              </ul>
-                            </div>
-                            <div className="rounded-xl border border-red-100 bg-white p-3">
-                              <div className="mb-1 font-bold text-red-700">
-                                Perlu Diperbaiki
-                              </div>
-                              <ul className="list-disc space-y-1 pl-4 text-slate-600">
-                                {aiData.weaknesses.map((w, idx) => (
-                                  <li key={idx}>{w}</li>
-                                ))}
-                              </ul>
-                            </div>
-                            <div className="rounded-xl border border-amber-100 bg-white p-3">
-                              <div className="mb-1 font-bold text-amber-700">
-                                Saran Verifikasi & Belajar
-                              </div>
-                              <ul className="list-disc space-y-1 pl-4 text-slate-600">
-                                {aiData.review_recommendations.map((r, idx) => (
-                                  <li key={idx}>{r}</li>
-                                ))}
-                              </ul>
-                              <p className="mt-2 border-t border-slate-100 pt-2 text-slate-700">
-                                {aiData.study_advice}
-                              </p>
-                            </div>
-                          </div>
-                        </div>
-                      )}
                     </div>
+                  )}
 
-                    {/* Split View: Overlay Visual, Pencocokan Siswa DB & Editor Manual */}
-                    <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
-                      <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
-                        <div>
-                          <div className="flex flex-wrap items-center gap-2.5">
-                            <h3 className="text-base font-bold text-slate-900">
-                              Verifikasi Identitas Siswa & Jawaban LJK
-                            </h3>
-                            <span className="inline-flex items-baseline gap-1 rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-1 text-sm font-extrabold text-indigo-800">
-                              Nilai: {formatScore100(activeSubmission.percentage)}
-                              <span className="text-[11px] font-semibold text-indigo-500">
-                                / 100 ({getScorePredicate(activeSubmission.percentage).grade})
-                              </span>
+                  {/* ================================================================= */}
+                  {/* TAB 2: GRADESCOPE SPLIT-SCREEN INSPECTOR (LEMBAR + ESAI + AI)     */}
+                  {/* ================================================================= */}
+                  {activeTab === "detail" && activeSubmission && (
+                    <div className="space-y-4">
+                      {/* GRADESCOPE STUDENT SWITCHER & ACTION BAR */}
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-950 px-4 py-3 text-white shadow-md">
+                        {/* Navigasi Cepat Antar Siswa */}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={activeSubIndex <= 0}
+                            onClick={() => {
+                              if (activeSubIndex > 0) {
+                                void handleSelectSubmission(submissions[activeSubIndex - 1].id);
+                              }
+                            }}
+                            title="Siswa Sebelumnya"
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-800 bg-slate-900 text-slate-300 transition hover:bg-slate-800 disabled:opacity-35"
+                          >
+                            <ChevronLeft className="h-4 w-4" />
+                          </button>
+
+                          <select
+                            value={activeSubmission.id}
+                            onChange={(e) => void handleSelectSubmission(Number(e.target.value))}
+                            className="max-w-64 rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-bold text-white focus:border-indigo-400 focus:outline-none"
+                          >
+                            {submissions.map((s, idx) => (
+                              <option key={s.id} value={s.id}>
+                                {idx + 1}/{submissions.length} — {s.student_name} (
+                                {formatScore100(s.percentage)})
+                              </option>
+                            ))}
+                          </select>
+
+                          <button
+                            type="button"
+                            disabled={
+                              activeSubIndex < 0 || activeSubIndex >= submissions.length - 1
+                            }
+                            onClick={() => {
+                              if (activeSubIndex >= 0 && activeSubIndex < submissions.length - 1) {
+                                void handleSelectSubmission(submissions[activeSubIndex + 1].id);
+                              }
+                            }}
+                            title="Siswa Berikutnya"
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-800 bg-slate-900 text-slate-300 transition hover:bg-slate-800 disabled:opacity-35"
+                          >
+                            <ChevronRight className="h-4 w-4" />
+                          </button>
+
+                          {/* Lencana Nilai Besar */}
+                          <div className="ml-1 flex items-baseline gap-1.5 rounded-xl bg-emerald-500/15 px-3 py-1 ring-1 ring-emerald-400/30">
+                            <span className="text-base font-extrabold text-emerald-300">
+                              {formatScore100(activeSubmission.percentage)}
+                            </span>
+                            <span className="text-[11px] font-semibold text-emerald-200/80">
+                              / 100 • Predikat {getScorePredicate(activeSubmission.percentage).grade}
                             </span>
                           </div>
-                          <p className="mt-0.5 text-xs text-slate-500">
-                            Rubrik Paket A: PG @2 poin • Isian @3 poin • Esai @5 poin (Sebagian =
-                            50% poin soal) • Kemiripan Nama DB:{" "}
-                            <strong>{Math.round(activeSubmission.name_match_score * 100)}%</strong>
-                          </p>
                         </div>
 
+                        {/* Tautan Siswa DB + Tombol AI + Simpan Verifikasi */}
                         <div className="flex flex-wrap items-center gap-2">
                           <select
                             value={selectedReviewStudentId}
                             onChange={(e) => setSelectedReviewStudentId(e.target.value)}
-                            className="rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 focus:border-indigo-500 focus:outline-none"
+                            className="max-w-56 rounded-xl border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 focus:border-indigo-400 focus:outline-none"
                           >
-                            <option value="">-- Pilih / Tautkan Siswa dari DB --</option>
-                            {students.map((stu) => (
+                            <option value="">
+                              {selectedExam?.target_class
+                                ? `-- Tautkan Siswa Kelas ${selectedExam.target_class} --`
+                                : "-- Tautkan Siswa dari DB --"}
+                            </option>
+                            {examClassStudents.map((stu) => (
                               <option key={stu.id} value={stu.id}>
                                 {stu.full_name}
                                 {stu.class_name ? ` (${stu.class_name})` : ""}
-                                {stu.student_identifier ? ` - ${stu.student_identifier}` : ""}
                               </option>
                             ))}
                           </select>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleRegradeWithAi()}
+                            disabled={aiLoading}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-400/40 bg-indigo-500/20 px-3 py-1.5 text-xs font-semibold text-indigo-200 transition hover:bg-indigo-500/30 disabled:opacity-50"
+                          >
+                            <Sparkles className="h-3.5 w-3.5 text-indigo-300" />
+                            {aiLoading ? "Memproses AI..." : "Koreksi Ulang AI"}
+                          </button>
 
                           {hasPendingReviewEdits && (
                             <button
                               type="button"
                               onClick={() => void handleSaveReview()}
                               disabled={loading}
-                              className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-700"
+                              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-1.5 text-xs font-bold text-slate-950 shadow-sm transition hover:bg-emerald-400"
                             >
-                              Simpan Verifikasi
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              Simpan Verifikasi ({Object.keys(overrides).length})
                             </button>
                           )}
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
-                        <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-100">
-                          {activeSubmission.overlay_file_path ? (
-                            // eslint-disable-next-line @next/next/no-img-element
-                            <img
-                              src={api.overlayImageUrl(activeSubmission.id, overlayVersion)}
-                              alt="Overlay hasil koreksi LJK"
-                              className="h-auto w-full object-contain"
-                            />
-                          ) : (
-                            <div className="p-8 text-center text-xs text-slate-500">
-                              Tidak ada pratinjau gambar untuk input digital.
+                      {/* WIDE SPLIT-SCREEN: KANVAS KERTAS (7 KOLOM) & DOCK PENILAIAN (5 KOLOM) */}
+                      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+                        {/* KIRI: DARK CANVAS SHEET & ESSAY VIEWER */}
+                        <div className="flex flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-md lg:col-span-7">
+                          <div className="flex items-center justify-between border-b border-slate-800 bg-slate-950/80 px-4 py-2.5 text-xs text-slate-300">
+                            <div className="flex items-center gap-2">
+                              <ScanLine className="h-3.5 w-3.5 text-emerald-400" />
+                              <span className="font-semibold">
+                                Lembar Jawaban: {activeSubmission.student_name}
+                              </span>
+                              <span className="text-[11px] text-slate-500">
+                                (Kemiripan Nama DB: {Math.round(activeSubmission.name_match_score * 100)}%)
+                              </span>
                             </div>
-                          )}
+
+                            {/* Kontrol Zoom Kanvas */}
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => setCanvasZoom((z) => Math.max(75, z - 25))}
+                                className="rounded-lg bg-slate-800 p-1 text-slate-300 hover:bg-slate-700"
+                                title="Perkecil"
+                              >
+                                <ZoomOut className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setCanvasZoom(100)}
+                                className="rounded-lg bg-slate-800 px-2 py-0.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-700"
+                              >
+                                {canvasZoom}%
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setCanvasZoom((z) => Math.min(200, z + 25))}
+                                className="rounded-lg bg-slate-800 p-1 text-slate-300 hover:bg-slate-700"
+                                title="Perbesar tulisan tangan"
+                              >
+                                <ZoomIn className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="max-h-[75vh] flex-1 overflow-auto p-4">
+                            {activeSubmission.overlay_file_path ? (
+                              <div
+                                className="mx-auto transition-all"
+                                style={{ width: `${canvasZoom}%` }}
+                              >
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
+                                <img
+                                  src={api.overlayImageUrl(activeSubmission.id, overlayVersion)}
+                                  alt="Lembar jawaban siswa"
+                                  className="h-auto w-full rounded-lg bg-white shadow-lg"
+                                />
+                              </div>
+                            ) : (
+                              <div className="flex h-64 items-center justify-center text-xs text-slate-400">
+                                Tidak ada pratinjau gambar untuk submisi digital ini.
+                              </div>
+                            )}
+                          </div>
                         </div>
 
-                        <div className="max-h-[540px] overflow-y-auto pr-1">
-                          <table className="w-full text-left text-xs">
-                            <thead className="sticky top-0 border-b border-slate-200 bg-white text-slate-500">
-                              <tr>
-                                <th className="py-2">No</th>
-                                <th className="py-2">Terbaca</th>
-                                <th className="py-2">Kunci</th>
-                                <th className="py-2">Poin</th>
-                                <th className="py-2">Koreksi</th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-100">
-                              {activeSubmission.results.map((item) => {
-                                const currentVal =
-                                  overrides[item.question_number] ??
-                                  (item.detected_answer ?? "");
-                                const statInfo = analysis.find(
-                                  (a) => a.question_number === item.question_number,
-                                );
-                                const qType = statInfo?.question_type ?? "multiple_choice";
-                                return (
-                                  <tr
-                                    key={item.id}
-                                    className={item.needs_review ? "bg-amber-50/80" : ""}
-                                  >
-                                    <td className="py-2 font-semibold">
-                                      #{item.question_number}
-                                      {qType !== "multiple_choice" && (
-                                        <span className="ml-1 rounded bg-slate-100 px-1 py-0.5 text-[10px] text-slate-600">
-                                          {qType === "short_answer" ? "Isian" : "Esai"}
-                                        </span>
-                                      )}
-                                    </td>
-                                    <td
-                                      dir="auto"
-                                      title={item.notes ?? undefined}
-                                      className={`py-2 font-bold ${
-                                        item.is_correct ? "text-emerald-700" : "text-red-600"
+                        {/* KANAN: DOCK PENILAIAN BUTIR SOAL & DIAGNOSTIK AI */}
+                        <div className="flex max-h-[81vh] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs lg:col-span-5">
+                          {/* Sub-tab Dock: Butir Soal vs Diagnostik AI */}
+                          <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50/80 px-4 py-2.5">
+                            <div className="inline-flex rounded-xl bg-slate-200/70 p-0.5 text-xs">
+                              <button
+                                type="button"
+                                onClick={() => setInspectorTab("questions")}
+                                className={`rounded-lg px-3 py-1.5 font-bold transition ${
+                                  inspectorTab === "questions"
+                                    ? "bg-white text-slate-900 shadow-2xs"
+                                    : "text-slate-600 hover:text-slate-900"
+                                }`}
+                              >
+                                Butir Soal ({activeSubmission.results.length})
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setInspectorTab("ai")}
+                                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 font-bold transition ${
+                                  inspectorTab === "ai"
+                                    ? "bg-indigo-600 text-white shadow-2xs"
+                                    : "text-slate-600 hover:text-slate-900"
+                                }`}
+                              >
+                                <Sparkles className="h-3 w-3" />
+                                Diagnostik AI
+                              </button>
+                            </div>
+
+                            {inspectorTab === "questions" && (
+                              <div className="flex items-center gap-1 text-[11px]">
+                                <Filter className="h-3 w-3 text-slate-400" />
+                                <select
+                                  value={questionFilter}
+                                  onChange={(e) =>
+                                    setQuestionFilter(e.target.value as QuestionFilter)
+                                  }
+                                  className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 focus:outline-none"
+                                >
+                                  <option value="all">Semua Soal</option>
+                                  <option value="attention">Salah / Perlu Cek</option>
+                                  <option value="written">Isian & Esai Saja</option>
+                                </select>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Isi Dock 1: Kartu/Daftar Butir Soal (Transkripsi Esai Terbaca Utuh) */}
+                          {inspectorTab === "questions" && (
+                            <div className="flex-1 divide-y divide-slate-100 overflow-y-auto px-4 py-2">
+                              {filteredQuestionResults.length === 0 ? (
+                                <div className="py-12 text-center text-xs text-slate-500">
+                                  Tidak ada butir soal pada filter ini.
+                                </div>
+                              ) : (
+                                filteredQuestionResults.map((item) => {
+                                  const currentVal =
+                                    overrides[item.question_number] ?? (item.detected_answer ?? "");
+                                  const statInfo = analysis.find(
+                                    (a) => a.question_number === item.question_number,
+                                  );
+                                  const qType = statInfo?.question_type ?? "multiple_choice";
+                                  const isWritten = qType !== "multiple_choice";
+
+                                  return (
+                                    <div
+                                      key={item.id}
+                                      className={`py-3 ${
+                                        item.needs_review ? "-mx-4 bg-amber-50/70 px-4" : ""
                                       }`}
                                     >
-                                      <div>{item.detected_answer ?? "-"}</div>
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2">
+                                          <span className="text-xs font-extrabold text-slate-900">
+                                            #{item.question_number}
+                                          </span>
+                                          <span
+                                            className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                              qType === "multiple_choice"
+                                                ? "bg-slate-100 text-slate-600"
+                                                : qType === "short_answer"
+                                                  ? "bg-emerald-100 text-emerald-800"
+                                                  : "bg-amber-100 text-amber-800"
+                                            }`}
+                                          >
+                                            {qType === "multiple_choice"
+                                              ? "PG"
+                                              : qType === "short_answer"
+                                                ? `Isian${statInfo?.section_number ? ` ${statInfo.section_number}` : ""}`
+                                                : `Esai${statInfo?.section_number ? ` ${statInfo.section_number}` : ""}`}
+                                          </span>
+                                          <span
+                                            className={`text-xs font-bold ${
+                                              item.is_correct ? "text-emerald-700" : "text-red-600"
+                                            }`}
+                                          >
+                                            {item.detected_answer ?? "KOSONG"}
+                                          </span>
+                                          {!isWritten && (
+                                            <span className="font-mono text-[11px] text-slate-400">
+                                              (Kunci: {item.expected_answer})
+                                            </span>
+                                          )}
+                                        </div>
+
+                                        <div className="flex items-center gap-2">
+                                          <span
+                                            className={`rounded-md px-2 py-0.5 text-xs font-bold ${
+                                              item.score_awarded > 0
+                                                ? "bg-emerald-50 text-emerald-700"
+                                                : "bg-slate-100 text-slate-500"
+                                            }`}
+                                          >
+                                            +{Number(item.score_awarded.toFixed(2))
+                                              .toString()
+                                              .replace(".", ",")}
+                                          </span>
+
+                                          {qType === "multiple_choice" ? (
+                                            <select
+                                              value={currentVal}
+                                              onChange={(e) =>
+                                                setOverrides((prev) => ({
+                                                  ...prev,
+                                                  [item.question_number]: e.target.value,
+                                                }))
+                                              }
+                                              className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-800 focus:border-indigo-500 focus:outline-none"
+                                            >
+                                              <option value="">Kosong</option>
+                                              {CHOICE_LETTERS.slice(
+                                                0,
+                                                selectedExam.choices_count,
+                                              ).map((c) => (
+                                                <option key={c} value={c}>
+                                                  {c}
+                                                </option>
+                                              ))}
+                                            </select>
+                                          ) : (
+                                            <select
+                                              value={currentVal}
+                                              onChange={(e) =>
+                                                setOverrides((prev) => ({
+                                                  ...prev,
+                                                  [item.question_number]: e.target.value,
+                                                }))
+                                              }
+                                              className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-800 focus:border-indigo-500 focus:outline-none"
+                                            >
+                                              <option value="">Belum Dinilai</option>
+                                              <option value="BENAR">Benar (100%)</option>
+                                              <option value="SEBAGIAN">Sebagian (50%)</option>
+                                              <option value="SALAH">Salah (0%)</option>
+                                            </select>
+                                          )}
+                                        </div>
+                                      </div>
+
+                                      {/* Pokok Soal & Transkripsi Tulisan Tangan (Utuh & Mudah Dibaca!) */}
+                                      {isWritten && statInfo?.prompt_snippet && (
+                                        <div
+                                          dir="auto"
+                                          className="mt-1.5 text-[11px] text-slate-500"
+                                        >
+                                          <strong className="text-slate-600">Soal:</strong>{" "}
+                                          {statInfo.prompt_snippet}
+                                        </div>
+                                      )}
                                       {item.notes && (
-                                        <div className="max-w-36 truncate text-[10px] font-normal text-slate-500">
+                                        <div
+                                          dir="auto"
+                                          className="mt-1.5 rounded-lg border border-slate-200/80 bg-slate-50 px-2.5 py-1.5 text-[11px] leading-relaxed text-slate-700"
+                                        >
                                           {item.notes}
                                         </div>
                                       )}
-                                    </td>
-                                    <td
-                                      dir="auto"
-                                      title={item.expected_answer}
-                                      className="max-w-28 truncate py-2 font-mono text-slate-700"
-                                    >
-                                      {item.expected_answer}
-                                    </td>
-                                    <td className="py-2 font-semibold text-slate-700">
-                                      +{Number(item.score_awarded.toFixed(2))
-                                        .toString()
-                                        .replace(".", ",")}
-                                    </td>
-                                    <td className="py-2">
-                                      {qType === "multiple_choice" ? (
-                                        <select
-                                          value={currentVal}
-                                          onChange={(e) =>
-                                            setOverrides((prev) => ({
-                                              ...prev,
-                                              [item.question_number]: e.target.value,
-                                            }))
-                                          }
-                                          className="rounded-lg border border-slate-200 px-2 py-1 text-xs focus:border-indigo-500 focus:outline-none"
-                                        >
-                                          <option value="">Kosong</option>
-                                          {CHOICE_LETTERS.slice(
-                                            0,
-                                            selectedExam.choices_count,
-                                          ).map((c) => (
-                                            <option key={c} value={c}>
-                                              {c}
-                                            </option>
-                                          ))}
-                                        </select>
-                                      ) : (
-                                        <select
-                                          value={currentVal}
-                                          onChange={(e) =>
-                                            setOverrides((prev) => ({
-                                              ...prev,
-                                              [item.question_number]: e.target.value,
-                                            }))
-                                          }
-                                          className="rounded-lg border border-slate-200 px-2 py-1 text-xs focus:border-indigo-500 focus:outline-none"
-                                        >
-                                          <option value="">Belum Dinilai</option>
-                                          <option value="BENAR">Benar (100%)</option>
-                                          {qType === "essay" && (
-                                            <option value="SEBAGIAN">Sebagian (50%)</option>
-                                          )}
-                                          <option value="SALAH">Salah (0%)</option>
-                                        </select>
-                                      )}
-                                    </td>
-                                  </tr>
-                                );
-                              })}
-                            </tbody>
-                          </table>
+                                    </div>
+                                  );
+                                })
+                              )}
+                            </div>
+                          )}
+
+                          {/* Isi Dock 2: Diagnostik AI Mendalam */}
+                          {inspectorTab === "ai" && (
+                            <div className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
+                              <div className="flex items-center justify-between rounded-xl border border-indigo-100 bg-indigo-50/70 px-3.5 py-2.5">
+                                <div>
+                                  <div className="font-bold text-indigo-950">
+                                    Provider: {aiData?.provider_used ?? "local_diagnostic"}
+                                  </div>
+                                  <div className="text-[11px] text-indigo-700">
+                                    Penguasaan: {aiData?.mastery_level ?? "-"}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRunAiAnalysis()}
+                                  disabled={aiLoading}
+                                  className="rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                                >
+                                  {aiLoading ? "Memproses..." : "Perbarui Analisis"}
+                                </button>
+                              </div>
+
+                              {aiData ? (
+                                <>
+                                  <p className="rounded-xl border border-slate-200 bg-slate-50 p-3 leading-relaxed text-slate-700">
+                                    {aiData.summary}
+                                  </p>
+
+                                  <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3">
+                                    <div className="mb-1.5 font-bold text-emerald-800">
+                                      Kekuatan Penguasaan Materi
+                                    </div>
+                                    <ul className="list-disc space-y-1 pl-4 text-slate-700">
+                                      {aiData.strengths.map((s, idx) => (
+                                        <li key={idx}>{s}</li>
+                                      ))}
+                                    </ul>
+                                  </div>
+
+                                  <div className="rounded-xl border border-red-200 bg-red-50/40 p-3">
+                                    <div className="mb-1.5 font-bold text-red-800">
+                                      Kelemahan & Nomor Keliru
+                                    </div>
+                                    <ul className="list-disc space-y-1 pl-4 text-slate-700">
+                                      {aiData.weaknesses.map((w, idx) => (
+                                        <li key={idx}>{w}</li>
+                                      ))}
+                                    </ul>
+                                  </div>
+
+                                  <div className="rounded-xl border border-amber-200 bg-amber-50/40 p-3">
+                                    <div className="mb-1.5 font-bold text-amber-900">
+                                      Saran Verifikasi & Belajar
+                                    </div>
+                                    <ul className="list-disc space-y-1 pl-4 text-slate-700">
+                                      {aiData.review_recommendations.map((r, idx) => (
+                                        <li key={idx}>{r}</li>
+                                      ))}
+                                    </ul>
+                                    <p className="mt-2 border-t border-amber-200/70 pt-2 font-medium text-slate-800">
+                                      {aiData.study_advice}
+                                    </p>
+                                  </div>
+                                </>
+                              ) : (
+                                <div className="py-10 text-center text-slate-500">
+                                  Belum ada data analisis AI pada lembar ini.
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
                       </div>
                     </div>
-                  </div>
-                )}
+                  )}
 
-                {/* TAB 3: ANALISIS BUTIR SOAL */}
-                {activeTab === "analysis" && (
-                  <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
-                    <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <h2 className="flex items-center gap-2 text-sm font-bold text-slate-900">
-                          <BarChart3 className="h-4 w-4 text-indigo-600" />
-                          Statistik Tingkat Akurasi & Kunci per Nomor Soal
-                        </h2>
-                        <p className="mt-0.5 text-xs text-slate-500">
-                          Klik <strong>Edit Kunci Jawaban</strong> bila ada kunci nomor soal yang
-                          ingin diperbaiki.
-                        </p>
+                  {/* ================================================================= */}
+                  {/* TAB 3: ANALISIS BUTIR SOAL                                        */}
+                  {/* ================================================================= */}
+                  {activeTab === "analysis" && (
+                    <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+                      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h2 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                            <BarChart3 className="h-4 w-4 text-indigo-600" />
+                            Analisis Tingkat Kesukaran & Kunci per Nomor Soal
+                          </h2>
+                          <p className="mt-0.5 text-xs text-slate-500">
+                            Klik <strong>Edit Kunci & Rubrik</strong> jika ingin menyesuaikan kunci
+                            atau poin per soal.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowAnswerKeyModal(true)}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+                        >
+                          <KeyRound className="h-3.5 w-3.5" />
+                          Edit Kunci & Rubrik
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => setShowAnswerKeyModal(true)}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
-                      >
-                        <KeyRound className="h-3.5 w-3.5" />
-                        Edit Kunci Jawaban
-                      </button>
-                    </div>
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3">
-                      {analysis.map((stat) => {
-                        const isMc = stat.question_type === "multiple_choice";
-                        const isShort = stat.question_type === "short_answer";
-                        return (
-                          <div
-                            key={stat.question_number}
-                            className="rounded-xl border border-slate-200/80 p-3.5"
-                          >
-                            <div className="flex items-center justify-between gap-2 text-xs font-bold">
-                              <div className="flex items-center gap-1.5">
-                                <span className="text-slate-900">
-                                  #{stat.question_number}
-                                </span>
-                                <span
-                                  className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                                    isMc
-                                      ? "bg-indigo-50 text-indigo-700"
+
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4">
+                        {analysis.map((stat) => {
+                          const isMc = stat.question_type === "multiple_choice";
+                          const isShort = stat.question_type === "short_answer";
+                          return (
+                            <div
+                              key={stat.question_number}
+                              className="rounded-xl border border-slate-200/80 p-3.5 transition hover:border-indigo-200"
+                            >
+                              <div className="flex items-center justify-between gap-2 text-xs font-bold">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-slate-900">#{stat.question_number}</span>
+                                  <span
+                                    className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                      isMc
+                                        ? "bg-indigo-50 text-indigo-700"
+                                        : isShort
+                                          ? "bg-emerald-100 text-emerald-800"
+                                          : "bg-amber-100 text-amber-800"
+                                    }`}
+                                  >
+                                    {isMc
+                                      ? "PG"
                                       : isShort
-                                        ? "bg-emerald-100 text-emerald-800"
-                                        : "bg-amber-100 text-amber-800"
-                                  }`}
+                                        ? `Isian${stat.section_number ? ` ${stat.section_number}` : ""}`
+                                        : `Esai${stat.section_number ? ` ${stat.section_number}` : ""}`}
+                                  </span>
+                                </div>
+                                <span
+                                  dir="auto"
+                                  title={stat.answer_key}
+                                  className="max-w-32 truncate rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-700"
                                 >
-                                  {isMc
-                                    ? "PG"
-                                    : isShort
-                                      ? `Isian${stat.section_number ? ` ${stat.section_number}` : ""}`
-                                      : `Esai${stat.section_number ? ` ${stat.section_number}` : ""}`}
+                                  {stat.answer_key}
                                 </span>
                               </div>
-                              <span
-                                dir="auto"
-                                title={stat.answer_key}
-                                className="max-w-36 truncate rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-700"
-                              >
-                                {stat.answer_key}
-                              </span>
+                              {stat.prompt_snippet && (
+                                <p
+                                  dir="auto"
+                                  className="mt-1.5 line-clamp-2 text-[11px] text-slate-500"
+                                >
+                                  {stat.prompt_snippet}
+                                </p>
+                              )}
+                              <div className="mt-2.5 flex items-center justify-between text-xs text-slate-600">
+                                <span>
+                                  Benar {stat.correct_count}/{stat.total_attempts}
+                                </span>
+                                <span className="font-bold text-slate-900">
+                                  {stat.accuracy_rate}%
+                                </span>
+                              </div>
+                              <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                                <div
+                                  className={`h-full rounded-full ${
+                                    stat.accuracy_rate >= 70
+                                      ? "bg-emerald-500"
+                                      : stat.accuracy_rate >= 40
+                                        ? "bg-amber-500"
+                                        : "bg-red-500"
+                                  }`}
+                                  style={{ width: `${Math.min(100, stat.accuracy_rate)}%` }}
+                                />
+                              </div>
                             </div>
-                            {stat.prompt_snippet && (
-                              <p
-                                dir="auto"
-                                className="mt-1.5 line-clamp-2 text-[11px] text-slate-500"
-                              >
-                                {stat.prompt_snippet}
-                              </p>
-                            )}
-                            <div className="mt-2 flex items-center justify-between text-xs text-slate-600">
-                              <span>
-                                Benar {stat.correct_count}/{stat.total_attempts}
-                              </span>
-                              <span className="font-semibold text-indigo-700">
-                                {stat.accuracy_rate}%
-                              </span>
-                            </div>
-                            <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-100">
-                              <div
-                                className={`h-full rounded-full ${
-                                  stat.accuracy_rate >= 70
-                                    ? "bg-emerald-500"
-                                    : stat.accuracy_rate >= 40
-                                      ? "bg-amber-500"
-                                      : "bg-red-500"
-                                }`}
-                                style={{ width: `${Math.min(100, stat.accuracy_rate)}%` }}
-                              />
-                            </div>
-                          </div>
-                        );
-                      })}
+                          );
+                        })}
+                      </div>
                     </div>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white px-6 py-20 text-center shadow-xs">
+                  <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-950 text-emerald-400">
+                    <GraduationCap className="h-6 w-6" />
                   </div>
-                )}
-              </>
-            ) : (
-              <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center shadow-sm">
-                <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600">
-                  <GraduationCap className="h-6 w-6" />
+                  <h2 className="text-base font-bold text-slate-900">
+                    Belum Ada Paket Ujian yang Aktif
+                  </h2>
+                  <p className="mt-1 max-w-md text-xs text-slate-500">
+                    Buat paket ujian baru terlebih dahulu, lalu unggah foto/PDF lembar jawaban siswa
+                    untuk mulai memeriksa di Studio Koreksi Cepat.
+                  </p>
+                  <div className="mt-5 flex gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setShowStudentModal(true)}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-600 bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-100"
+                    >
+                      <Users className="h-4 w-4" />
+                      Cek Database Siswa ({students.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowCreateModal(true)}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+                    >
+                      <Plus className="h-4 w-4" />
+                      Buat Paket Ujian
+                    </button>
+                  </div>
                 </div>
-                <h2 className="text-base font-bold text-slate-900">
-                  Mulai dengan Impor Database Siswa & Buat Ujian
-                </h2>
-                <p className="mt-1 max-w-md text-xs text-slate-500">
-                  Impor file Excel/CSV daftar siswa Anda terlebih dahulu, buat paket ujian, lalu
-                  unggah banyak lembar jawaban sekaligus untuk dikoreksi otomatis.
-                </p>
-                <div className="mt-5 flex gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setShowStudentModal(true)}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-600 bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-100"
-                  >
-                    <Users className="h-4 w-4" />
-                    Impor Database Siswa
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowCreateModal(true)}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
-                  >
-                    <Plus className="h-4 w-4" />
-                    Buat Paket Ujian
-                  </button>
-                </div>
-              </div>
-            )}
-          </section>
-        </div>
-      </main>
+              )}
+            </>
+          )}
+        </main>
+      </div>
 
-      {/* Modal Database Siswa & Mata Pelajaran */}
+      {/* MODAL PENDUKUNG */}
       <StudentDatabaseModal
         open={showStudentModal}
         students={students}
@@ -1677,7 +2446,7 @@ export default function HomePage() {
           if (selectedExamId !== null) {
             await loadExamDetails(selectedExamId);
           }
-          setNotice("Kunci jawaban berhasil diperbarui dan seluruh skor telah dihitung ulang.");
+          setNotice("Kunci & rubrik berhasil diperbarui; seluruh nilai telah dihitung ulang.");
         }}
       />
       <AiSettingsModal
@@ -1694,13 +2463,11 @@ export default function HomePage() {
           );
         }}
       />
-      {showTeacherModal && (
-        <TeacherAccountsModal onClose={() => setShowTeacherModal(false)} />
-      )}
+      {showTeacherModal && <TeacherAccountsModal onClose={() => setShowTeacherModal(false)} />}
 
-      {/* Modal Buat Paket Ujian */}
+      {/* MODAL BUAT PAKET UJIAN BARU */}
       {showCreateModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
           <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
             <div className="mb-4 flex items-center justify-between">
               <h2 className="text-lg font-bold text-slate-900">Buat Paket Ujian Baru</h2>
@@ -1722,7 +2489,7 @@ export default function HomePage() {
                   required
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  placeholder="Contoh: UAS Fisika Semester Ganjil"
+                  placeholder="Contoh: UAS Fotografi Semester Ganjil"
                   className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
                 />
               </div>
@@ -1783,7 +2550,7 @@ export default function HomePage() {
                     list="student-classes-list"
                     value={targetClass}
                     onChange={(e) => setTargetClass(e.target.value)}
-                    placeholder="Contoh: X IPA 1"
+                    placeholder="Contoh: 11"
                     className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
                   />
                   <datalist id="student-classes-list">
@@ -1810,11 +2577,11 @@ export default function HomePage() {
                 </div>
                 <div>
                   <label className="mb-1 block text-xs font-semibold text-slate-700">
-                    Skor Benar / Soal
+                    Skor Dasar (Skala 100 = 1)
                   </label>
                   <input
                     type="number"
-                    min={1}
+                    min={0.5}
                     step="0.5"
                     value={correctScore}
                     onChange={(e) => setCorrectScore(Number(e.target.value))}
@@ -1861,8 +2628,8 @@ export default function HomePage() {
 
               <div>
                 <label className="mb-1 block text-xs font-semibold text-slate-700">
-                  Kunci Jawaban (mendukung <code>1. A  11. B</code> multi-kolom,{" "}
-                  <code>1. B. Teks</code>, atau <code>A B C D E</code>)
+                  Kunci Jawaban PG Awal (mendukung <code>1. A  11. B</code> multi-kolom atau{" "}
+                  <code>A B C D E</code>)
                 </label>
                 <textarea
                   rows={3}

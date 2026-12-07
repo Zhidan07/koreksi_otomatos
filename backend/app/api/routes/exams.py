@@ -38,8 +38,8 @@ from app.services.omr.batch_helper import (
     extract_text_from_pdf,
     stitch_pages_vertically,
 )
-from app.services.omr.layout import CHOICE_LETTERS, compute_sheet_layout, render_ljk_template
-from app.services.omr.processor import read_omr_sheet, render_grading_overlay
+from app.services.omr.layout import CHOICE_LETTERS, render_ljk_template
+from app.services.omr.processor import read_answer_sheet, render_grading_overlay
 from app.services.omr.question_sheet_parser import parse_question_sheet_text
 from app.services.scoring.objective import (
     DetectedAnswer,
@@ -48,6 +48,7 @@ from app.services.scoring.objective import (
     grade_objective_questions,
 )
 from app.services.students.matcher import (
+    class_codes_match,
     extract_candidate_name_from_filename,
     format_roster_for_ai,
     match_student_in_db,
@@ -112,11 +113,18 @@ def _check_upload_size(raw_bytes: bytes) -> None:
         )
 
 
+def _roster_for_exam(db: Session, exam: Exam) -> list[Student]:
+    """Daftar siswa yang boleh dicocokkan: hanya kelas paket ujian bila sudah ditetapkan."""
+    all_students = db.query(Student).order_by(Student.full_name.asc()).all()
+    if not exam.target_class:
+        return all_students
+    scoped = [s for s in all_students if class_codes_match(s.class_name, exam.target_class)]
+    # Jangan kunci pencocokan bila kelas ujian belum punya siswa terdaftar sama sekali.
+    return scoped or all_students
+
+
 def _compute_missing_students(db: Session, exam: Exam) -> list[Student]:
-    query = db.query(Student)
-    if exam.target_class:
-        query = query.filter(Student.class_name == exam.target_class)
-    roster = query.order_by(Student.full_name.asc()).all()
+    roster = _roster_for_exam(db, exam)
     if not roster:
         return []
 
@@ -211,8 +219,24 @@ async def _process_single_omr_image(
 ) -> Submission:
     roster_names = format_roster_for_ai(roster, preferred_class=exam.target_class)
     has_non_mc = any(q.question_type != "multiple_choice" for q in exam.questions)
+    omr_output = (
+        read_answer_sheet(
+            image_bgr=image_bgr,
+            total_questions=_omr_mc_count(exam),
+            choices_count=exam.choices_count,
+        )
+        if _omr_mc_count(exam) > 0 and exam.grading_mode != "ai_vision"
+        else None
+    )
+    # Template bulatan OMR maupun LJK tabel cetak (tanda coretan pada huruf)
+    # sama-sama sudah terbaca andal, jadi tidak perlu menebak lewat AI.
+    has_reliable_answers = bool(
+        omr_output is not None
+        and (omr_output.aligned_with_markers or omr_output.variant == "table")
+    )
+
     use_ai_vision = exam.grading_mode == "ai_vision" or (
-        has_non_mc and bool(settings.gemini_api_key)
+        (has_non_mc or not has_reliable_answers) and bool(settings.gemini_api_key)
     )
     all_pages_bgr = [image_bgr, *(extra_pages_bgr or [])]
 
@@ -243,20 +267,10 @@ async def _process_single_omr_image(
             ),
         )
 
-    omr_output = (
-        read_omr_sheet(
-            image_bgr=image_bgr,
-            total_questions=_omr_mc_count(exam),
-            choices_count=exam.choices_count,
-        )
-        if _omr_mc_count(exam) > 0 and exam.grading_mode != "ai_vision"
-        else None
-    )
-
     if ai_sheet_result is not None:
         ai_identity, detected_answers_map, ai_diag = ai_sheet_result
-        # Jika mode hibrida OMR + soal campuran, utamakan presisi OMR untuk PG yang terbaca jelas
-        if omr_output is not None:
+        # Utamakan presisi OMR bila grid lembar jawaban benar-benar terbaca
+        if omr_output is not None and has_reliable_answers:
             for q_num, omr_det in omr_output.detected_answers.items():
                 if omr_det.detected_answer is not None and not omr_det.needs_review:
                     detected_answers_map[q_num] = omr_det
@@ -285,22 +299,28 @@ async def _process_single_omr_image(
         if manual_identifier and manual_identifier.strip()
         else None
     )
+    # Kelas paket ujian bersifat mengikat: kelas yang terbaca dari lembar tidak boleh
+    # menggantinya, karena seluruh siswa ujian ini memang dari kelas tersebut.
     raw_class: str | None = exam.target_class
 
     if not raw_name and ai_identity is not None:
         raw_name = ai_identity.student_name
         raw_nis = raw_nis or ai_identity.student_identifier
-        raw_class = ai_identity.class_name or raw_class
+        if not exam.target_class:
+            raw_class = ai_identity.class_name or raw_class
 
     if not raw_name and omr_output is not None:
         extracted_id = await extract_identity_from_header_image(
             warped_bgr=omr_output.warped_color,
             roster_names=roster_names,
+            expected_class=exam.target_class,
+            header_box=omr_output.header_box,
         )
         if extracted_id is not None:
             raw_name = extracted_id.student_name
             raw_nis = raw_nis or extracted_id.student_identifier
-            raw_class = extracted_id.class_name or raw_class
+            if not exam.target_class:
+                raw_class = extracted_id.class_name or raw_class
 
     if not raw_name:
         raw_name = extract_candidate_name_from_filename(filename_label)
@@ -316,19 +336,19 @@ async def _process_single_omr_image(
     if matched_student is not None:
         final_name = matched_student.full_name
         final_nis = matched_student.student_identifier or raw_nis
-        final_class = matched_student.class_name or raw_class
+        final_class = exam.target_class or matched_student.class_name or raw_class
         match_score = match.score
         force_review = not match.is_confident and not bool(manual_name)
     elif manual_name and manual_name.strip():
         final_name = manual_name.strip()
         final_nis = raw_nis
-        final_class = raw_class
+        final_class = exam.target_class or raw_class
         match_score = 1.0
         force_review = False
     else:
         final_name = raw_name or f"Belum Dikenali ({Path(filename_label).stem[:24]})"
         final_nis = raw_nis
-        final_class = raw_class
+        final_class = exam.target_class or raw_class
         match_score = match.score
         force_review = True
 
@@ -346,7 +366,7 @@ async def _process_single_omr_image(
         original_path.write_bytes(raw_bytes)
 
     overlay_path = settings.overlays_dir / f"exam{exam.id}_{file_token}_overlay.png"
-    if omr_output is not None:
+    if omr_output is not None and (has_reliable_answers or ai_sheet_result is None):
         overlay_img = render_grading_overlay(
             warped_bgr=omr_output.warped_color,
             layout=omr_output.layout,
@@ -354,6 +374,7 @@ async def _process_single_omr_image(
             total_score=report.total_score,
             max_score=report.max_score,
             percentage=report.percentage,
+            regions=omr_output.regions,
         )
         if extra_pages_bgr:
             overlay_img = stitch_pages_vertically([overlay_img, *extra_pages_bgr])
@@ -510,6 +531,7 @@ def update_exam_questions(
     # Hitung ulang semua submission yang sudah ada agar nilai & analisis butir soal akurat
     for sub in exam.submissions:
         warped_bgr: np.ndarray | None = None
+        sheet_read = None
         if (
             layout_changed
             and sub.source_type == "omr_image"
@@ -518,9 +540,11 @@ def update_exam_questions(
         ):
             orig = cv2.imread(sub.original_file_path)
             if orig is not None:
-                omr_read = read_omr_sheet(orig, _omr_mc_count(exam), exam.choices_count)
-                detected_map = omr_read.detected_answers
-                warped_bgr = omr_read.warped_color
+                sheet_read = read_answer_sheet(
+                    orig, _omr_mc_count(exam), exam.choices_count
+                )
+                detected_map = sheet_read.detected_answers
+                warped_bgr = sheet_read.warped_color
             else:
                 detected_map = {
                     r.question_number: DetectedAnswer(
@@ -578,14 +602,14 @@ def update_exam_questions(
             if warped_bgr is None:
                 orig = cv2.imread(sub.original_file_path)
                 if orig is not None:
-                    warped_bgr = read_omr_sheet(
+                    sheet_read = read_answer_sheet(
                         orig, _omr_mc_count(exam), exam.choices_count
-                    ).warped_color
+                    )
+                    warped_bgr = sheet_read.warped_color
             if warped_bgr is not None:
-                layout = compute_sheet_layout(_omr_mc_count(exam), exam.choices_count)
                 overlay = render_grading_overlay(
                     warped_bgr=warped_bgr,
-                    layout=layout,
+                    layout=sheet_read.layout if sheet_read is not None else None,
                     scored_items=[
                         ScoredItem(
                             question_number=it.question_number,
@@ -602,6 +626,7 @@ def update_exam_questions(
                     total_score=report.total_score,
                     max_score=report.max_score,
                     percentage=report.percentage,
+                    regions=sheet_read.regions if sheet_read is not None else None,
                 )
                 cv2.imwrite(sub.overlay_file_path, overlay)
 
@@ -674,7 +699,7 @@ def grade_digital_submission(
     db: DbSession,
 ) -> Submission:
     exam = _get_exam_or_404(db, exam_id)
-    roster = db.query(Student).all()
+    roster = _roster_for_exam(db, exam)
     match = match_student_in_db(
         candidates=roster,
         raw_name=payload.student_name,
@@ -733,7 +758,7 @@ async def grade_omr_submission(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    roster = db.query(Student).all()
+    roster = _roster_for_exam(db, exam)
     label, img_bgr, sheet_bytes, suffix = sheets[0]
     extra_pages = [p_bgr for _, p_bgr, _, _ in sheets[1:]]
     return await _process_single_omr_image(
@@ -766,11 +791,12 @@ async def grade_batch_omr_submissions(
     if not files:
         raise HTTPException(status_code=400, detail="Pilih minimal satu berkas gambar atau PDF.")
 
-    roster = db.query(Student).all()
+    roster = _roster_for_exam(db, exam)
     graded_list: list[Submission] = []
     has_non_mc = any(q.question_type != "multiple_choice" for q in exam.questions)
     normalized_pdf_mode = pdf_mode.strip().lower()
 
+    extracted_per_file: list[tuple[str, list[tuple[str, np.ndarray, bytes, str]]]] = []
     for upload in files:
         raw_bytes = await upload.read()
         if not raw_bytes:
@@ -785,42 +811,92 @@ async def grade_batch_omr_submissions(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if sheets:
+            extracted_per_file.append((orig_filename, sheets))
 
-        combine_pdf_as_one_student = len(sheets) > 1 and (
-            normalized_pdf_mode == "per_file"
-            or (
-                normalized_pdf_mode == "auto"
-                and (has_non_mc or exam.grading_mode == "ai_vision")
-                and len(sheets) <= 4
-            )
+    if not extracted_per_file:
+        raise HTTPException(status_code=400, detail="Tidak ada halaman LJK yang dapat diproses.")
+
+    # Ratakan semua halaman bila mode menggabungkan seluruh file (1 folder siswa) atau tiap 2 hal
+    all_flat_sheets = [item for _, file_sheets in extracted_per_file for item in file_sheets]
+    all_single_image_files = (
+        len(extracted_per_file) > 1
+        and all(len(s_list) == 1 for _, s_list in extracted_per_file)
+    )
+    auto_combine_folder_images = (
+        normalized_pdf_mode == "auto"
+        and (has_non_mc or exam.grading_mode == "ai_vision")
+        and all_single_image_files
+        and 2 <= len(all_flat_sheets) <= 4
+    )
+
+    if normalized_pdf_mode == "single_student" or auto_combine_folder_images:
+        _, first_bgr, first_bytes, first_suffix = all_flat_sheets[0]
+        extra_pages = [p_bgr for _, p_bgr, _, _ in all_flat_sheets[1:]]
+        sub = await _process_single_omr_image(
+            db=db,
+            exam=exam,
+            roster=roster,
+            image_bgr=first_bgr,
+            raw_bytes=first_bytes,
+            filename_label=extracted_per_file[0][0],
+            suffix=first_suffix,
+            extra_pages_bgr=extra_pages,
         )
-
-        if combine_pdf_as_one_student:
-            _, first_bgr, first_bytes, first_suffix = sheets[0]
-            extra_pages = [p_bgr for _, p_bgr, _, _ in sheets[1:]]
+        graded_list.append(sub)
+    elif normalized_pdf_mode == "per_2_pages":
+        for idx in range(0, len(all_flat_sheets), 2):
+            pair = all_flat_sheets[idx : idx + 2]
+            label, first_bgr, first_bytes, first_suffix = pair[0]
+            extra_pages = [p_bgr for _, p_bgr, _, _ in pair[1:]]
             sub = await _process_single_omr_image(
                 db=db,
                 exam=exam,
                 roster=roster,
                 image_bgr=first_bgr,
                 raw_bytes=first_bytes,
-                filename_label=orig_filename,
+                filename_label=label,
                 suffix=first_suffix,
                 extra_pages_bgr=extra_pages,
             )
             graded_list.append(sub)
-        else:
-            for label, img_bgr, sheet_bytes, suffix in sheets:
+    else:
+        for orig_filename, sheets in extracted_per_file:
+            combine_pdf_as_one_student = len(sheets) > 1 and (
+                normalized_pdf_mode == "per_file"
+                or (
+                    normalized_pdf_mode == "auto"
+                    and (has_non_mc or exam.grading_mode == "ai_vision")
+                    and len(sheets) <= 4
+                )
+            )
+
+            if combine_pdf_as_one_student:
+                _, first_bgr, first_bytes, first_suffix = sheets[0]
+                extra_pages = [p_bgr for _, p_bgr, _, _ in sheets[1:]]
                 sub = await _process_single_omr_image(
                     db=db,
                     exam=exam,
                     roster=roster,
-                    image_bgr=img_bgr,
-                    raw_bytes=sheet_bytes,
-                    filename_label=label,
-                    suffix=suffix,
+                    image_bgr=first_bgr,
+                    raw_bytes=first_bytes,
+                    filename_label=orig_filename,
+                    suffix=first_suffix,
+                    extra_pages_bgr=extra_pages,
                 )
                 graded_list.append(sub)
+            else:
+                for label, img_bgr, sheet_bytes, suffix in sheets:
+                    sub = await _process_single_omr_image(
+                        db=db,
+                        exam=exam,
+                        roster=roster,
+                        image_bgr=img_bgr,
+                        raw_bytes=sheet_bytes,
+                        filename_label=label,
+                        suffix=suffix,
+                    )
+                    graded_list.append(sub)
 
     if not graded_list:
         raise HTTPException(status_code=400, detail="Tidak ada halaman LJK yang dapat diproses.")
@@ -956,7 +1032,7 @@ def review_submission(
         submission.student_id = linked_stu.id
         submission.student_name = linked_stu.full_name
         submission.student_identifier = linked_stu.student_identifier
-        submission.class_name = linked_stu.class_name or exam.target_class
+        submission.class_name = exam.target_class or linked_stu.class_name
         submission.name_match_score = 1.0
     elif payload.student_name and payload.student_name.strip():
         submission.student_name = payload.student_name.strip()
@@ -1015,9 +1091,7 @@ def review_submission(
     if submission.original_file_path and Path(submission.original_file_path).exists():
         orig = cv2.imread(submission.original_file_path)
         if orig is not None:
-            mc_cnt = _omr_mc_count(exam)
-            omr_read = read_omr_sheet(orig, mc_cnt, exam.choices_count)
-            layout = compute_sheet_layout(mc_cnt, exam.choices_count)
+            sheet_read = read_answer_sheet(orig, _omr_mc_count(exam), exam.choices_count)
             scored_items = [
                 ScoredItem(
                     question_number=item.question_number,
@@ -1032,12 +1106,13 @@ def review_submission(
                 for item in report.items
             ]
             overlay = render_grading_overlay(
-                warped_bgr=omr_read.warped_color,
-                layout=layout,
+                warped_bgr=sheet_read.warped_color,
+                layout=sheet_read.layout,
                 scored_items=scored_items,
                 total_score=report.total_score,
                 max_score=report.max_score,
                 percentage=report.percentage,
+                regions=sheet_read.regions,
             )
             if submission.overlay_file_path:
                 cv2.imwrite(submission.overlay_file_path, overlay)
@@ -1249,7 +1324,7 @@ async def regrade_submission_with_ai(
     if image_bgr is None:
         raise HTTPException(status_code=400, detail="Gagal membaca gambar lembar jawaban.")
 
-    roster = db.query(Student).all()
+    roster = _roster_for_exam(db, exam)
     roster_names = format_roster_for_ai(roster, preferred_class=exam.target_class)
     ai_res = await grade_full_sheet_with_ai(
         exam=exam,

@@ -116,11 +116,12 @@ def compute_name_similarity(query_name: str, target_name: str) -> float:
     seq_score = SequenceMatcher(None, q_norm, t_norm).ratio()
 
     # Skor subset token (mis. siswa hanya menulis 2 kata pertama dari 3 kata nama lengkap)
+    # Token yang mirip sebagian tetap diberi kredit agar salah baca 1 huruf (mis. "Abdilah"
+    # vs "Abdillah") tidak langsung dianggap nama berbeda.
     matched_tokens = 0.0
     for qt in q_tokens:
         best_tok = max(SequenceMatcher(None, qt, tt).ratio() for tt in t_tokens)
-        if best_tok >= 0.85:
-            matched_tokens += best_tok
+        matched_tokens += max(0.0, (best_tok - 0.55) / 0.45)
 
     subset_ratio = matched_tokens / max(1, min(len(q_tokens), len(t_tokens)))
     jaccard_den = max(1, len(set(q_tokens) | set(t_tokens)))
@@ -154,6 +155,21 @@ def _normalize_class_code(raw_cls: str | None) -> str:
         if joined.startswith(grade):
             return grade
     return joined
+
+
+def class_codes_match(student_class: str | None, target_class: str | None) -> bool:
+    """Cek apakah kelas siswa termasuk kelas paket ujian (toleran 'XI DKV' vs '11')."""
+    if not target_class or not target_class.strip():
+        return True
+    student_code = (student_class or "").strip().lower()
+    target_code = target_class.strip().lower()
+    if not student_code:
+        return False
+    if student_code == target_code:
+        return True
+    normalized_student = _normalize_class_code(student_code)
+    normalized_target = _normalize_class_code(target_code)
+    return bool(normalized_student) and normalized_student == normalized_target
 
 
 def format_roster_for_ai(

@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import mimetypes
@@ -9,6 +10,7 @@ import cv2
 import httpx
 import numpy as np
 from google import genai
+from google.genai import errors as genai_errors
 from pydantic import BaseModel, Field
 
 from app.core.config import settings
@@ -89,12 +91,88 @@ def _normalize_gemini_model(raw_model: str) -> str:
 _SHARED_ASYNC_IPV4_CLIENT: httpx.AsyncClient | None = None
 _SHARED_SYNC_IPV4_CLIENT: httpx.Client | None = None
 
+# Batas waktu tegas per jenis panggilan: tanpa ini SDK bisa menunggu retry 429 selama belasan jam.
+_HEADER_IDENTITY_TIMEOUT_SEC = 45.0
+_DIAGNOSTIC_TIMEOUT_SEC = 75.0
+_FULL_SHEET_TIMEOUT_SEC = 110.0
+
+
+def _gemini_failure_reason(exc: BaseException) -> str:
+    """Menandai kegagalan Gemini karena kuota habis (HTTP 429) atau masalah lain."""
+    if isinstance(exc, genai_errors.APIError) and getattr(exc, "code", None) == 429:
+        return "quota"
+    text = f"{type(exc).__name__} {exc}".lower()
+    if "429" in text or "resource_exhausted" in text or "quota" in text:
+        return "quota"
+    return "error"
+
+
+class GeminiUnavailableError(RuntimeError):
+    """Gemini tidak dapat dipakai: kuota habis, timeout, atau gangguan layanan."""
+
+    def __init__(self, message: str, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+_FALLBACK_GEMINI_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-4-argon",
+)
+
+
+async def _create_interaction(
+    client: genai.Client,
+    kwargs: dict[str, Any],
+    timeout_sec: float,
+) -> Any:
+    """Memanggil Interactions API dengan batas waktu & fallback otomatis saat kuota 429 habis."""
+    primary_model = str(kwargs.get("model") or "gemini-4-hydrogen")
+    candidates = [primary_model] + [m for m in _FALLBACK_GEMINI_MODELS if m != primary_model]
+    last_quota_exc: Exception | None = None
+
+    for candidate_model in candidates:
+        attempt_kwargs = dict(kwargs)
+        attempt_kwargs["model"] = candidate_model
+        gen_cfg = _thinking_config(candidate_model, "low")
+        if gen_cfg:
+            attempt_kwargs["generation_config"] = gen_cfg
+        else:
+            attempt_kwargs.pop("generation_config", None)
+        try:
+            result = await asyncio.wait_for(
+                client.aio.interactions.create(**attempt_kwargs),
+                timeout=timeout_sec,
+            )
+            kwargs["model"] = candidate_model
+            return result
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            raise GeminiUnavailableError(
+                f"Gemini tidak merespons dalam {timeout_sec:.0f} detik (timeout).",
+                reason="timeout",
+            ) from exc
+        except Exception as exc:
+            if _gemini_failure_reason(exc) == "quota":
+                last_quota_exc = exc
+                continue
+            raise
+
+    raise GeminiUnavailableError(
+        "Kuota harian semua model Gemini sementara habis (HTTP 429). Coba lagi nanti.",
+        reason="quota",
+    ) from last_quota_exc
+
+
+# 429 langsung dilempar tanpa retry panjang, agar fallback lokal / error 502 cepat tercapai.
+_GENAI_HTTP_OPTIONS: dict[str, Any] = {"retry_options": {"attempts": 1}}
+
 
 def _build_genai_client(timeout_sec: float = 110.0) -> genai.Client:
     """Membuat client Gemini (memakai transport IPv4 khusus di Windows agar bebas jeda IPv6)."""
     global _SHARED_ASYNC_IPV4_CLIENT, _SHARED_SYNC_IPV4_CLIENT
     if sys.platform != "win32":
-        return genai.Client(api_key=settings.gemini_api_key)
+        return genai.Client(api_key=settings.gemini_api_key, http_options=_GENAI_HTTP_OPTIONS)
     try:
         if _SHARED_ASYNC_IPV4_CLIENT is None or _SHARED_ASYNC_IPV4_CLIENT.is_closed:
             _SHARED_ASYNC_IPV4_CLIENT = httpx.AsyncClient(
@@ -109,6 +187,7 @@ def _build_genai_client(timeout_sec: float = 110.0) -> genai.Client:
         return genai.Client(
             api_key=settings.gemini_api_key,
             http_options={
+                **_GENAI_HTTP_OPTIONS,
                 "httpx_client": _SHARED_SYNC_IPV4_CLIENT,
                 "httpx_async_client": _SHARED_ASYNC_IPV4_CLIENT,
             },
@@ -121,7 +200,8 @@ def _thinking_config(model_name: str, level: str = "low") -> dict[str, Any] | No
     """Mengatur thinking_level rendah/menengah agar ekstraksi JSON cepat & presisi."""
     lower = model_name.lower()
     if lower.startswith(("gemini-4-", "gemini-3")):
-        return {"thinking_level": level}
+        # API hanya menerima huruf kecil: minimal/low/medium/high/xhigh.
+        return {"thinking_level": level.lower()}
     return None
 
 
@@ -175,17 +255,34 @@ def _mastery_label(percentage: float) -> str:
 async def extract_identity_from_header_image(
     warped_bgr: np.ndarray,
     roster_names: list[str] | None = None,
+    expected_class: str | None = None,
+    header_box: tuple[int, int, int, int] | None = None,
 ) -> ExtractedHeaderIdentity | None:
     """Membaca tulisan Nama Siswa & NIS dari area header LJK memakai Gemini 4."""
     if not settings.gemini_api_key:
         return None
 
-    # Potong hanya area kotak header (y=40..245, x=110..890) agar cepat & hemat token
-    header_crop = warped_bgr[40:245, 110:890]
+    # Potong hanya area kotak header agar cepat & hemat token. LJK tabel cetak memakai
+    # header_box sendiri karena ukuran lembarnya bukan kanvas standar 1000x1400.
+    if header_box is not None:
+        box_top, box_bottom, box_left, box_right = header_box
+        header_crop = warped_bgr[box_top:box_bottom, box_left:box_right]
+    else:
+        header_crop = warped_bgr[40:245, 110:890]
     if header_crop.size == 0:
         header_crop = warped_bgr
 
-    ok, encoded = cv2.imencode(".jpg", header_crop, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    # Perbesar 2x: tulisan tangan pada baris nama hanya ~20 px pada kanvas 1000x1400,
+    # sehingga detail huruf jauh lebih terbaca setelah di-upscale.
+    header_crop = cv2.resize(
+        header_crop,
+        None,
+        fx=2.0,
+        fy=2.0,
+        interpolation=cv2.INTER_CUBIC,
+    )
+
+    ok, encoded = cv2.imencode(".jpg", header_crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
     if not ok:
         return None
     b64_img = base64.b64encode(encoded.tobytes()).decode("utf-8")
@@ -198,16 +295,24 @@ async def extract_identity_from_header_image(
             f"(pilih ejaan yang sesuai jika tulisan tangan cocok): {sample_names}"
         )
 
+    class_hint = ""
+    if expected_class:
+        class_hint = (
+            f"\nSeluruh peserta ujian ini berasal dari kelas '{expected_class}'. "
+            "Gunakan kelas tersebut untuk kolom class_name, jangan menulis kelas lain."
+        )
+
     prompt = (
         "Baca kotak identitas pada bagian atas Lembar Jawaban Komputer (LJK) ini. "
         "Ekstrak Nama Siswa, NIS/ID, dan Kelas yang ditulis tangan atau diketik. "
         "Jika kolom Nama kosong (hanya garis bawah kosong), kembalikan null untuk student_name."
+        f"{class_hint}"
         f"{roster_hint}"
     )
 
     try:
         model_name = _normalize_gemini_model(settings.gemini_model)
-        client = _build_genai_client(timeout_sec=60.0)
+        client = _build_genai_client(timeout_sec=_HEADER_IDENTITY_TIMEOUT_SEC)
         gen_cfg = _thinking_config(model_name, "low")
         kwargs: dict[str, Any] = {
             "model": model_name,
@@ -223,7 +328,7 @@ async def extract_identity_from_header_image(
         }
         if gen_cfg:
             kwargs["generation_config"] = gen_cfg
-        interaction = await client.aio.interactions.create(**kwargs)
+        interaction = await _create_interaction(client, kwargs, _HEADER_IDENTITY_TIMEOUT_SEC)
         if not interaction.output_text:
             return None
         return ExtractedHeaderIdentity.model_validate_json(interaction.output_text)
@@ -388,7 +493,7 @@ async def _analyze_with_gemini(exam: Exam, submission: Submission) -> dict[str, 
         blocks.append({"type": "text", "text": "Lampiran Lembar Jawaban Siswa:"})
         blocks.append(a_block)
 
-    client = _build_genai_client(timeout_sec=90.0)
+    client = _build_genai_client(timeout_sec=_DIAGNOSTIC_TIMEOUT_SEC)
     gen_cfg = _thinking_config(model_name, "low")
     kwargs: dict[str, Any] = {
         "model": model_name,
@@ -401,7 +506,7 @@ async def _analyze_with_gemini(exam: Exam, submission: Submission) -> dict[str, 
     }
     if gen_cfg:
         kwargs["generation_config"] = gen_cfg
-    interaction = await client.aio.interactions.create(**kwargs)
+    interaction = await _create_interaction(client, kwargs, _DIAGNOSTIC_TIMEOUT_SEC)
     validated = DiagnosticSchema.model_validate_json(interaction.output_text or "{}")
     parsed = validated.model_dump()
     parsed["provider_used"] = f"gemini:{model_name}"
@@ -454,9 +559,16 @@ async def analyze_submission_with_ai(exam: Exam, submission: Submission) -> dict
             return await _analyze_with_openai_compatible(exam, submission)
     except Exception as exc:
         fallback = build_local_diagnostic(exam, submission)
-        fallback["fallback_reason"] = (
-            f"Provider AI eksternal gagal ({type(exc).__name__}), memakai diagnostik lokal."
-        )
+        if isinstance(exc, GeminiUnavailableError):
+            cause = {
+                "quota": "kuota Gemini habis",
+                "timeout": "Gemini timeout",
+            }.get(exc.reason, "Gemini gagal")
+            fallback["fallback_reason"] = f"{cause}, memakai diagnostik lokal."
+        else:
+            fallback["fallback_reason"] = (
+                f"Provider AI eksternal gagal ({type(exc).__name__}), memakai diagnostik lokal."
+            )
         return fallback
 
     return build_local_diagnostic(exam, submission)
@@ -498,7 +610,7 @@ async def grade_full_sheet_with_ai(
     )
     b64_pages: list[str] = []
     for page_img in raw_pages[:6]:
-        encoded_page = _encode_bgr_as_jpeg_b64(page_img, max_dim=1850, quality=88)
+        encoded_page = _encode_bgr_as_jpeg_b64(page_img, max_dim=1550, quality=84)
         if encoded_page:
             b64_pages.append(encoded_page)
     if not b64_pages:
@@ -524,6 +636,11 @@ async def grade_full_sheet_with_ai(
             "\nDaftar siswa/santri terdaftar (utamakan ejaan resmi dari daftar ini bila cocok "
             "dengan nama atau No Peserta/ID di kertas): "
             + ", ".join(roster_names[:300])
+        )
+    if exam.target_class:
+        roster_hint += (
+            f"\nSeluruh peserta ujian ini kelas '{exam.target_class}'. Isi class_name dengan "
+            "kelas tersebut dan JANGAN menebak kelas lain."
         )
 
     target_cls = exam.target_class or "-"
@@ -569,7 +686,7 @@ async def grade_full_sheet_with_ai(
 
     try:
         model_name = _normalize_gemini_model(settings.gemini_model)
-        client = _build_genai_client(timeout_sec=115.0)
+        client = _build_genai_client(timeout_sec=_FULL_SHEET_TIMEOUT_SEC)
         gen_cfg = _thinking_config(model_name, "low")
         kwargs: dict[str, Any] = {
             "model": model_name,
@@ -582,7 +699,8 @@ async def grade_full_sheet_with_ai(
         }
         if gen_cfg:
             kwargs["generation_config"] = gen_cfg
-        interaction = await client.aio.interactions.create(**kwargs)
+        interaction = await _create_interaction(client, kwargs, _FULL_SHEET_TIMEOUT_SEC)
+        model_name = str(kwargs.get("model") or model_name)
         if not interaction.output_text:
             return None
         parsed = AIFullSheetGradeSchema.model_validate_json(interaction.output_text)

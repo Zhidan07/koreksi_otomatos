@@ -11,6 +11,7 @@ from app.services.omr.layout import (
     compute_sheet_layout,
     get_canonical_marker_centers,
 )
+from app.services.omr.table_reader import TableCellRegion, read_table_sheet
 from app.services.scoring.objective import DetectedAnswer, ScoredItem
 
 
@@ -20,8 +21,11 @@ class OMRReadOutput:
 
     detected_answers: dict[int, DetectedAnswer]
     warped_color: np.ndarray
-    layout: SheetLayout
+    layout: SheetLayout | None
     aligned_with_markers: bool
+    regions: dict[int, list[TableCellRegion]] | None = None
+    variant: str = "bubbles"
+    header_box: tuple[int, int, int, int] | None = None
 
 
 def _order_quad_points(points: np.ndarray) -> np.ndarray:
@@ -223,19 +227,80 @@ def read_omr_sheet(
     )
 
 
+def read_answer_sheet(
+    image_bgr: np.ndarray,
+    total_questions: int,
+    choices_count: int = 5,
+) -> OMRReadOutput:
+    """Membaca LJK: utamakan template bulatan OMR, lalu jatuh ke LJK tabel cetak."""
+    bubble_read = read_omr_sheet(
+        image_bgr=image_bgr,
+        total_questions=total_questions,
+        choices_count=choices_count,
+    )
+    if bubble_read.aligned_with_markers:
+        return bubble_read
+
+    table_read = read_table_sheet(
+        image_bgr=image_bgr,
+        total_questions=total_questions,
+        choices_count=choices_count,
+    )
+    if table_read is None:
+        bubble_read.variant = "none"
+        return bubble_read
+
+    return OMRReadOutput(
+        detected_answers=table_read.detected_answers,
+        warped_color=table_read.aligned_image,
+        layout=None,
+        aligned_with_markers=False,
+        regions=table_read.regions,
+        variant="table",
+        header_box=table_read.header_box,
+    )
+
+
+def _draw_answer_region(
+    canvas: np.ndarray,
+    target: BubbleTarget | TableCellRegion,
+    color: tuple[int, int, int],
+    thickness: int,
+    pad: int = 0,
+) -> None:
+    """Menggambar penanda jawaban: bulatan OMR atau kotak sel LJK tabel."""
+    polygon = getattr(target, "polygon", None)
+    if polygon is not None:
+        points = np.asarray(polygon, dtype=np.int32).reshape(-1, 1, 2)
+        cv2.polylines(canvas, [points], True, color, thickness, cv2.LINE_AA)
+        return
+    cv2.circle(
+        canvas,
+        (int(target.cx), int(target.cy)),
+        int(target.radius) + pad,
+        color,
+        thickness,
+        cv2.LINE_AA,
+    )
+
+
 def render_grading_overlay(
     warped_bgr: np.ndarray,
-    layout: SheetLayout,
+    layout: SheetLayout | None,
     scored_items: list[ScoredItem],
     total_score: float,
     max_score: float,
     percentage: float,
+    regions: dict[int, list[TableCellRegion]] | None = None,
 ) -> np.ndarray:
     """Menggambar visualisasi hasil koreksi (hijau=benar, merah=salah, kuning=review)."""
     overlay = warped_bgr.copy()
     item_map = {item.question_number: item for item in scored_items}
+    regions_map = (
+        regions if regions is not None else (layout.bubbles_by_question if layout else {})
+    )
 
-    for q_num, targets in layout.bubbles_by_question.items():
+    for q_num, targets in regions_map.items():
         item = item_map.get(q_num)
         if item is None:
             continue
@@ -247,73 +312,49 @@ def render_grading_overlay(
         if item.needs_review:
             color = (0, 180, 255)  # Oranye/kuning (BGR)
             if detected_target:
-                cv2.circle(
-                    overlay,
-                    (detected_target.cx, detected_target.cy),
-                    detected_target.radius + 4,
-                    color,
-                    2,
-                    cv2.LINE_AA,
-                )
+                _draw_answer_region(overlay, detected_target, color, 2, pad=4)
             elif expected_target:
-                cv2.circle(
-                    overlay,
-                    (expected_target.cx, expected_target.cy),
-                    expected_target.radius + 4,
-                    color,
-                    2,
-                    cv2.LINE_AA,
-                )
+                _draw_answer_region(overlay, expected_target, color, 2, pad=4)
         elif item.is_correct and detected_target:
-            cv2.circle(
-                overlay,
-                (detected_target.cx, detected_target.cy),
-                detected_target.radius + 3,
-                (40, 175, 50),
-                3,
-                cv2.LINE_AA,
-            )
+            _draw_answer_region(overlay, detected_target, (40, 175, 50), 3, pad=3)
         else:
             if detected_target:
-                cv2.circle(
-                    overlay,
-                    (detected_target.cx, detected_target.cy),
-                    detected_target.radius + 3,
-                    (35, 45, 225),
-                    3,
-                    cv2.LINE_AA,
-                )
+                _draw_answer_region(overlay, detected_target, (35, 45, 225), 3, pad=3)
             if expected_target:
-                cv2.circle(
-                    overlay,
-                    (expected_target.cx, expected_target.cy),
-                    expected_target.radius + 3,
-                    (40, 175, 50),
-                    2,
-                    cv2.LINE_AA,
-                )
+                _draw_answer_region(overlay, expected_target, (40, 175, 50), 2, pad=3)
 
-    # Stamp badge nilai skala 0-100 di pojok kanan atas area header
-    cv2.rectangle(overlay, (665, 56), (880, 130), (245, 248, 255), -1)
-    cv2.rectangle(overlay, (665, 56), (880, 130), (30, 90, 200), 2)
+    # Stamp badge nilai skala 0-100 di pojok kanan atas; ukuran mengikuti resolusi lembar
+    canvas_width = overlay.shape[1]
+    if regions is not None:
+        scale = max(1.0, canvas_width / 1000.0)
+        badge_w, badge_h = int(215 * scale), int(74 * scale)
+        x1, y1 = canvas_width - int(24 * scale) - badge_w, int(24 * scale)
+    else:
+        scale = 1.0
+        badge_w, badge_h = 215, 74
+        x1, y1 = 665, 56
+    x2, y2 = x1 + badge_w, y1 + badge_h
+    cv2.rectangle(overlay, (x1, y1), (x2, y2), (245, 248, 255), -1)
+    cv2.rectangle(overlay, (x1, y1), (x2, y2), (30, 90, 200), 2)
+    thickness = max(1, int(round(2 * scale)))
     cv2.putText(
         overlay,
         f"NILAI: {percentage:.1f} / 100",
-        (678, 88),
+        (x1 + int(13 * scale), y1 + int(32 * scale)),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.58,
+        0.58 * scale,
         (20, 40, 140),
-        2,
+        thickness,
         cv2.LINE_AA,
     )
     cv2.putText(
         overlay,
         f"Poin: {total_score:g}/{max_score:g}",
-        (678, 118),
+        (x1 + int(13 * scale), y1 + int(62 * scale)),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.52,
+        0.52 * scale,
         (30, 130, 50),
-        2,
+        thickness,
         cv2.LINE_AA,
     )
     return overlay

@@ -161,32 +161,64 @@ export interface AIStatusResponse {
   masked_key?: string;
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, { credentials: "include", ...init });
-  if (res.status === 204) {
-    return undefined as T;
-  }
-  if (!res.ok) {
-    let message = `Request gagal (${res.status})`;
-    try {
-      const body = await res.json();
-      if (typeof body?.detail === "string") {
-        message = body.detail;
-      } else if (Array.isArray(body?.detail)) {
-        message = body.detail
-          .map((item: { loc?: Array<string | number>; msg?: string }) =>
-            item?.msg
-              ? `${String((item.loc ?? []).slice(-1)[0] ?? "input")}: ${item.msg}`
-              : JSON.stringify(item),
-          )
-          .join("; ");
-      }
-    } catch {
-      // Abaikan jika respons bukan JSON
+// Batas waktu request: tanpa ini tombol bisa berputar selamanya saat backend menunggu AI.
+const DEFAULT_TIMEOUT_MS = 60_000;
+const AI_ANALYSIS_TIMEOUT_MS = 95_000;
+const AI_GRADING_TIMEOUT_MS = 150_000;
+
+async function requestJson<T>(
+  url: string,
+  init?: RequestInit,
+  timeoutMs: number = DEFAULT_TIMEOUT_MS,
+): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const externalSignal = init?.signal ?? null;
+  const abortFromCaller = () => controller.abort();
+  externalSignal?.addEventListener("abort", abortFromCaller);
+  try {
+    const res = await fetch(url, {
+      credentials: "include",
+      ...init,
+      signal: controller.signal,
+    });
+    if (res.status === 204) {
+      return undefined as T;
     }
-    throw new ApiError(message, res.status);
+    if (!res.ok) {
+      let message = `Request gagal (${res.status})`;
+      try {
+        const body = await res.json();
+        if (typeof body?.detail === "string") {
+          message = body.detail;
+        } else if (Array.isArray(body?.detail)) {
+          message = body.detail
+            .map((item: { loc?: Array<string | number>; msg?: string }) =>
+              item?.msg
+                ? `${String((item.loc ?? []).slice(-1)[0] ?? "input")}: ${item.msg}`
+                : JSON.stringify(item),
+            )
+            .join("; ");
+        }
+      } catch {
+        // Abaikan jika respons bukan JSON
+      }
+      throw new ApiError(message, res.status);
+    }
+    return res.json() as Promise<T>;
+  } catch (err) {
+    if (controller.signal.aborted && !externalSignal?.aborted) {
+      throw new ApiError(
+        `Permintaan melebihi batas ${Math.round(timeoutMs / 1000)} detik dan dihentikan. ` +
+          "Coba lagi atau periksa status layanan AI.",
+        408,
+      );
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", abortFromCaller);
   }
-  return res.json() as Promise<T>;
 }
 
 export const api = {
@@ -339,7 +371,7 @@ export const api = {
   uploadBatchOmr: (
     examId: number,
     files: File[],
-    pdfMode: "auto" | "per_file" | "per_page" = "auto",
+    pdfMode: "auto" | "single_student" | "per_2_pages" | "per_file" | "per_page" = "auto",
   ) => {
     const fd = new FormData();
     for (const f of files) {
@@ -352,21 +384,34 @@ export const api = {
         method: "POST",
         body: fd,
       },
+      AI_GRADING_TIMEOUT_MS,
     );
   },
   uploadOmrSubmission: (examId: number, formData: FormData) =>
-    requestJson<SubmissionDetail>(`${API_BASE_URL}/exams/${examId}/submissions/omr`, {
-      method: "POST",
-      body: formData,
-    }),
+    requestJson<SubmissionDetail>(
+      `${API_BASE_URL}/exams/${examId}/submissions/omr`,
+      {
+        method: "POST",
+        body: formData,
+      },
+      AI_GRADING_TIMEOUT_MS,
+    ),
   runAiAnalysis: (submissionId: number) =>
-    requestJson<SubmissionDetail>(`${API_BASE_URL}/submissions/${submissionId}/ai-analyze`, {
-      method: "POST",
-    }),
+    requestJson<SubmissionDetail>(
+      `${API_BASE_URL}/submissions/${submissionId}/ai-analyze`,
+      {
+        method: "POST",
+      },
+      AI_ANALYSIS_TIMEOUT_MS,
+    ),
   regradeWithAi: (submissionId: number) =>
-    requestJson<SubmissionDetail>(`${API_BASE_URL}/submissions/${submissionId}/ai-regrade`, {
-      method: "POST",
-    }),
+    requestJson<SubmissionDetail>(
+      `${API_BASE_URL}/submissions/${submissionId}/ai-regrade`,
+      {
+        method: "POST",
+      },
+      AI_GRADING_TIMEOUT_MS,
+    ),
   reviewSubmission: (
     submissionId: number,
     payload: {
