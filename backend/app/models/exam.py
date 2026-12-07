@@ -7,6 +7,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -73,6 +74,10 @@ class Exam(Base):
     wrong_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     blank_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     question_sheet_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    question_sheet_data: Mapped[bytes | None] = mapped_column(
+        LargeBinary, nullable=True, deferred=True
+    )
+    question_sheet_mime: Mapped[str | None] = mapped_column(String(80), nullable=True)
     question_sheet_notes: Mapped[str | None] = mapped_column(String(30000), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
@@ -146,6 +151,12 @@ class Submission(Base):
     source_type: Mapped[str] = mapped_column(String(32), default="omr_image", nullable=False)
     original_file_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     overlay_file_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    original_image_data: Mapped[bytes | None] = mapped_column(
+        LargeBinary, nullable=True, deferred=True
+    )
+    overlay_image_data: Mapped[bytes | None] = mapped_column(
+        LargeBinary, nullable=True, deferred=True
+    )
 
     total_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     max_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)

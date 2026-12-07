@@ -42,6 +42,7 @@ class Base(DeclarativeBase):
 def ensure_schema_columns(target_engine: Engine) -> None:
     """Menambahkan kolom baru secara aman pada database yang sudah ada (SQLite/PostgreSQL)."""
     inspector = inspect(target_engine)
+    blob_type = "BYTEA" if target_engine.dialect.name == "postgresql" else "BLOB"
     migrations = {
         "teachers": {
             "recovery_code_hash": "VARCHAR(255)",
@@ -52,6 +53,8 @@ def ensure_schema_columns(target_engine: Engine) -> None:
             "grading_mode": "VARCHAR(32) DEFAULT 'omr_hybrid'",
             "arabic_mode": "VARCHAR(32) DEFAULT 'standard'",
             "question_sheet_path": "VARCHAR(500)",
+            "question_sheet_data": blob_type,
+            "question_sheet_mime": "VARCHAR(80)",
             "question_sheet_notes": "VARCHAR(30000)",
         },
         "submissions": {
@@ -59,6 +62,8 @@ def ensure_schema_columns(target_engine: Engine) -> None:
             "class_name": "VARCHAR(80)",
             "extracted_name": "VARCHAR(150)",
             "name_match_score": "FLOAT DEFAULT 1.0",
+            "original_image_data": blob_type,
+            "overlay_image_data": blob_type,
             "ai_analysis_json": "JSON",
         },
     }

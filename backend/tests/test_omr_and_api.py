@@ -393,3 +393,68 @@ def test_merge_pg_with_table_omr_cross_checks_disagreements():
     assert merged[3].needs_review is True
     assert merged[4].needs_review is True
 
+
+def test_overlay_and_question_sheet_fallback_to_db_when_disk_cleared(client: TestClient):
+    """Gambar overlay dan lembar soal tetap tampil dari DB walau berkas lokal (/tmp) terhapus."""
+    from pathlib import Path
+
+    res_exam = client.post(
+        "/api/v1/exams",
+        json={
+            "title": "Ujian Cloud Fallback",
+            "subject": "Informatika",
+            "grading_mode": "omr_hybrid",
+            "total_questions": 2,
+            "choices_count": 5,
+            "correct_score": 50.0,
+            "wrong_score": 0.0,
+            "blank_score": 0.0,
+            "questions": [
+                {"number": 1, "answer_key": "A", "weight": 1.0},
+                {"number": 2, "answer_key": "B", "weight": 1.0},
+            ],
+        },
+    )
+    assert res_exam.status_code == 201
+    exam_id = res_exam.json()["id"]
+
+    res_qsheet = client.post(
+        f"/api/v1/exams/{exam_id}/question-sheet",
+        files={"file": ("soal.txt", b"1. Soal contoh", "text/plain")},
+    )
+    assert res_qsheet.status_code == 200
+    qpath = res_qsheet.json()["question_sheet_path"]
+    assert qpath
+
+    sheet = render_ljk_template(
+        title="Ujian Cloud Fallback",
+        total_questions=2,
+        choices_count=5,
+        sample_answers={1: "A", 2: "B"},
+    )
+    ok, encoded = cv2.imencode(".png", sheet)
+    assert ok
+
+    res_sub = client.post(
+        f"/api/v1/exams/{exam_id}/submissions/omr",
+        data={"student_name": "Siswa Cloud"},
+        files={"file": ("siswa.png", encoded.tobytes(), "image/png")},
+    )
+    assert res_sub.status_code == 201
+    sub_id = res_sub.json()["id"]
+    ov_path = res_sub.json()["overlay_file_path"]
+    assert ov_path
+
+    # Simulasikan cold start Vercel (/tmp terhapus)
+    Path(ov_path).unlink(missing_ok=True)
+    Path(qpath).unlink(missing_ok=True)
+
+    res_ov = client.get(f"/api/v1/submissions/{sub_id}/overlay")
+    assert res_ov.status_code == 200
+    assert res_ov.headers["content-type"].startswith("image/")
+    assert len(res_ov.content) > 1000
+
+    res_qs = client.get(f"/api/v1/exams/{exam_id}/question-sheet")
+    assert res_qs.status_code == 200
+    assert b"1. Soal contoh" in res_qs.content
+

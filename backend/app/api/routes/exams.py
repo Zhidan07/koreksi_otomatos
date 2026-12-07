@@ -148,6 +148,35 @@ def _compute_missing_students(db: Session, exam: Exam) -> list[Student]:
     ]
 
 
+def _encode_bgr_jpeg_bytes(
+    img_bgr: np.ndarray,
+    max_width: int = 1350,
+    quality: int = 82,
+) -> bytes | None:
+    """Mengompresi gambar lembar ke JPEG ringkas agar muat & cepat dimuat dari DB."""
+    if img_bgr is None or img_bgr.size == 0:
+        return None
+    h, w = img_bgr.shape[:2]
+    resized = img_bgr
+    if w > max_width:
+        scale = max_width / float(w)
+        resized = cv2.resize(
+            img_bgr,
+            (max_width, max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    ok, encoded = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    return encoded.tobytes() if ok else None
+
+
+def _sniff_image_mime(raw: bytes) -> str:
+    if raw.startswith(b"\x89PNG"):
+        return "image/png"
+    if raw.startswith(b"RIFF") and b"WEBP" in raw[:16]:
+        return "image/webp"
+    return "image/jpeg"
+
+
 def _persist_submission(
     db: Session,
     exam: Exam,
@@ -162,6 +191,8 @@ def _persist_submission(
     force_review: bool = False,
     original_file_path: str | None = None,
     overlay_file_path: str | None = None,
+    original_image_data: bytes | None = None,
+    overlay_image_data: bytes | None = None,
     prebuilt_ai_analysis: dict | None = None,
 ) -> Submission:
     needs_review = report.needs_review or force_review
@@ -176,6 +207,8 @@ def _persist_submission(
         source_type=source_type,
         original_file_path=original_file_path,
         overlay_file_path=overlay_file_path,
+        original_image_data=original_image_data,
+        overlay_image_data=overlay_image_data,
         total_score=report.total_score,
         max_score=report.max_score,
         percentage=report.percentage,
@@ -492,7 +525,11 @@ async def _process_single_omr_image(
         cv2.imwrite(str(overlay_path), overlay_img)
     else:
         # Untuk mode lembar bebas AI Vision (pondok/esai), simpan pratinjau seluruh halaman
-        cv2.imwrite(str(overlay_path), stitched_bgr)
+        overlay_img = stitched_bgr
+        cv2.imwrite(str(overlay_path), overlay_img)
+
+    original_blob = _encode_bgr_jpeg_bytes(stitched_bgr, max_width=1450, quality=84)
+    overlay_blob = _encode_bgr_jpeg_bytes(overlay_img, max_width=1350, quality=82)
 
     return _persist_submission(
         db=db,
@@ -508,6 +545,8 @@ async def _process_single_omr_image(
         report=report,
         original_file_path=str(original_path),
         overlay_file_path=str(overlay_path),
+        original_image_data=original_blob,
+        overlay_image_data=overlay_blob,
         prebuilt_ai_analysis=ai_diag,
     )
 
@@ -1137,11 +1176,18 @@ def get_submission(submission_id: int, db: DbSession, teacher: CurrentTeacher) -
 @router.get("/submissions/{submission_id}/overlay")
 def get_submission_overlay(
     submission_id: int, db: DbSession, teacher: CurrentTeacher
-) -> FileResponse:
+) -> Response:
     submission = _get_submission_or_404(db, submission_id, teacher.id)
-    if not submission.overlay_file_path or not Path(submission.overlay_file_path).exists():
-        raise HTTPException(status_code=404, detail="Gambar overlay tidak tersedia.")
-    return FileResponse(submission.overlay_file_path, media_type="image/png")
+    if submission.overlay_file_path and Path(submission.overlay_file_path).exists():
+        return FileResponse(submission.overlay_file_path, media_type="image/png")
+    blob = submission.overlay_image_data
+    if blob:
+        return Response(
+            content=blob,
+            media_type=_sniff_image_mime(blob),
+            headers={"Cache-Control": "private, max-age=300"},
+        )
+    raise HTTPException(status_code=404, detail="Gambar overlay tidak tersedia.")
 
 
 @router.delete("/submissions/{submission_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -1359,6 +1405,17 @@ async def upload_question_sheet(
         dest = settings.question_sheets_dir / f"exam{exam.id}_soal_{token}{suffix}"
         dest.write_bytes(raw)
         exam.question_sheet_path = str(dest)
+        mime_map = {
+            ".pdf": "application/pdf",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".txt": "text/plain; charset=utf-8",
+        }
+        if len(raw) <= 6 * 1024 * 1024:
+            exam.question_sheet_data = raw
+            exam.question_sheet_mime = mime_map.get(suffix, "application/octet-stream")
 
         if suffix == ".txt":
             extracted_doc_text = raw.decode("utf-8", errors="ignore")[:28000]
@@ -1426,11 +1483,16 @@ async def upload_question_sheet(
 @router.get("/exams/{exam_id}/question-sheet")
 def download_question_sheet(
     exam_id: int, db: DbSession, teacher: CurrentTeacher
-) -> FileResponse:
+) -> Response:
     exam = _get_exam_or_404(db, exam_id, teacher.id)
-    if not exam.question_sheet_path or not Path(exam.question_sheet_path).exists():
-        raise HTTPException(status_code=404, detail="Lembar soal referensi belum diunggah.")
-    return FileResponse(exam.question_sheet_path)
+    if exam.question_sheet_path and Path(exam.question_sheet_path).exists():
+        return FileResponse(exam.question_sheet_path)
+    if exam.question_sheet_data:
+        return Response(
+            content=exam.question_sheet_data,
+            media_type=exam.question_sheet_mime or "application/pdf",
+        )
+    raise HTTPException(status_code=404, detail="Lembar soal referensi belum diunggah.")
 
 
 @router.post("/submissions/{submission_id}/ai-analyze", response_model=SubmissionDetail)
@@ -1465,13 +1527,18 @@ async def regrade_submission_with_ai(
                 "Isi GEMINI_API_KEY terlebih dahulu untuk koreksi tulisan tangan/esai via AI."
             ),
         )
-    if not submission.original_file_path or not Path(submission.original_file_path).exists():
+    image_bgr: np.ndarray | None = None
+    if submission.original_file_path and Path(submission.original_file_path).exists():
+        image_bgr = cv2.imread(submission.original_file_path)
+    elif submission.original_image_data:
+        buf = np.frombuffer(submission.original_image_data, np.uint8)
+        image_bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    else:
         raise HTTPException(
             status_code=400,
             detail="Berkas gambar lembar jawaban asli tidak ditemukan untuk dibaca AI.",
         )
 
-    image_bgr = cv2.imread(submission.original_file_path)
     if image_bgr is None:
         raise HTTPException(status_code=400, detail="Gagal membaca gambar lembar jawaban.")
 
@@ -1573,10 +1640,8 @@ async def regrade_submission_with_ai(
             )
         )
 
-    if (
-        submission.overlay_file_path
-        and omr_output is not None
-        and (omr_output.aligned_with_markers or omr_output.variant == "table")
+    if omr_output is not None and (
+        omr_output.aligned_with_markers or omr_output.variant == "table"
     ):
         overlay_img = render_grading_overlay(
             warped_bgr=omr_output.warped_color,
@@ -1589,7 +1654,17 @@ async def regrade_submission_with_ai(
         )
         if len(pages_for_regrade) > 1:
             overlay_img = stitch_pages_vertically([overlay_img, *pages_for_regrade[1:]])
-        cv2.imwrite(submission.overlay_file_path, overlay_img)
+        overlay_blob = _encode_bgr_jpeg_bytes(overlay_img, max_width=1350, quality=82)
+        if overlay_blob:
+            submission.overlay_image_data = overlay_blob
+            if not submission.overlay_file_path:
+                submission.overlay_file_path = f"db://submissions/{submission.id}/overlay.jpg"
+        if submission.overlay_file_path and not submission.overlay_file_path.startswith("db://"):
+            try:
+                Path(submission.overlay_file_path).parent.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(submission.overlay_file_path, overlay_img)
+            except OSError:
+                pass
 
     db.commit()
     db.refresh(submission)

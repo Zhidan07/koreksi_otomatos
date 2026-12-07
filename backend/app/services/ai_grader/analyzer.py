@@ -549,18 +549,39 @@ def _build_llm_prompt(exam: Exam, submission: Submission) -> str:
     )
 
 
-def _encode_interaction_media_block(file_path: str | None) -> dict[str, Any] | None:
-    """Mengubah berkas gambar/PDF menjadi blok input Interactions API (image / document)."""
-    if not file_path:
-        return None
-    path = Path(file_path)
-    if not path.exists() or not path.is_file():
-        return None
-    if path.stat().st_size > 12 * 1024 * 1024:
-        return None
+def _encode_interaction_media_block(
+    file_path: str | None,
+    fallback_bytes: bytes | None = None,
+    fallback_mime: str | None = None,
+) -> dict[str, Any] | None:
+    """Mengubah berkas/blob gambar/PDF menjadi blok input Interactions API (image / document)."""
+    raw_bytes: bytes | None = None
+    mime: str | None = fallback_mime
+    if file_path:
+        path = Path(file_path)
+        if path.exists() and path.is_file():
+            if path.stat().st_size > 12 * 1024 * 1024:
+                return None
+            raw_bytes = path.read_bytes()
+            guessed, _ = mimetypes.guess_type(str(path))
+            mime = guessed or mime
 
-    mime, _ = mimetypes.guess_type(str(path))
-    b64_data = base64.b64encode(path.read_bytes()).decode("utf-8")
+    if raw_bytes is None and fallback_bytes:
+        if len(fallback_bytes) > 12 * 1024 * 1024:
+            return None
+        raw_bytes = fallback_bytes
+
+    if not raw_bytes:
+        return None
+    if not mime:
+        if raw_bytes.startswith(b"%PDF"):
+            mime = "application/pdf"
+        elif raw_bytes.startswith(b"\x89PNG"):
+            mime = "image/png"
+        else:
+            mime = "image/jpeg"
+
+    b64_data = base64.b64encode(raw_bytes).decode("utf-8")
     if mime == "application/pdf":
         return {"type": "document", "data": b64_data, "mime_type": "application/pdf"}
     if mime in SUPPORTED_IMAGE_MIMES:
@@ -572,12 +593,20 @@ async def _analyze_with_gemini(exam: Exam, submission: Submission) -> dict[str, 
     model_name = _normalize_gemini_model(settings.gemini_model)
     blocks: list[dict[str, Any]] = [{"type": "text", "text": _build_llm_prompt(exam, submission)}]
 
-    q_block = _encode_interaction_media_block(exam.question_sheet_path)
+    q_block = _encode_interaction_media_block(
+        exam.question_sheet_path,
+        fallback_bytes=exam.question_sheet_data,
+        fallback_mime=exam.question_sheet_mime,
+    )
     if q_block is not None:
         blocks.append({"type": "text", "text": "Lampiran Lembar Soal Referensi:"})
         blocks.append(q_block)
 
-    a_block = _encode_interaction_media_block(submission.original_file_path)
+    a_block = _encode_interaction_media_block(
+        submission.original_file_path,
+        fallback_bytes=submission.original_image_data,
+        fallback_mime="image/jpeg",
+    )
     if a_block is not None:
         blocks.append({"type": "text", "text": "Lampiran Lembar Jawaban Siswa:"})
         blocks.append(a_block)
@@ -781,7 +810,11 @@ async def grade_full_sheet_with_ai(
     )
 
     blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-    q_block = _encode_interaction_media_block(exam.question_sheet_path)
+    q_block = _encode_interaction_media_block(
+        exam.question_sheet_path,
+        fallback_bytes=exam.question_sheet_data,
+        fallback_mime=exam.question_sheet_mime,
+    )
     if q_block is not None:
         blocks.append({"type": "text", "text": "Lampiran Lembar Soal Referensi:"})
         blocks.append(q_block)
