@@ -855,9 +855,10 @@ export default function HomePage() {
                 type="button"
                 onClick={() => void handleLogout()}
                 title="Keluar dari sesi login"
-                className="flex w-full items-center justify-center rounded-xl py-2 text-slate-500 transition hover:bg-red-950/60 hover:text-red-400"
+                className="flex w-full flex-col items-center gap-0.5 rounded-xl py-2 text-[10px] font-semibold text-red-400/90 transition hover:bg-red-950/60 hover:text-red-300"
               >
                 <LogOut className="h-4 w-4" />
+                <span>Keluar</span>
               </button>
             </>
           )}
@@ -1008,6 +1009,35 @@ export default function HomePage() {
                 <Plus className="h-3.5 w-3.5" />
                 Ujian Baru
               </button>
+
+              {/* Profil Guru Aktif, Tambah Akun Guru & Tombol Logout */}
+              {teacher && (
+                <div className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50/90 py-1 pl-2 pr-1.5">
+                  <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-slate-950 text-[10px] font-bold text-emerald-400">
+                    {teacherInitials}
+                  </div>
+                  <span className="hidden max-w-24 truncate text-xs font-semibold text-slate-800 sm:inline">
+                    {teacher.full_name}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowTeacherModal(true)}
+                    title="Kelola / Tambah Akun Guru"
+                    className="rounded-lg p-1 text-slate-500 transition hover:bg-indigo-100 hover:text-indigo-700"
+                  >
+                    <UserPlus className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleLogout()}
+                    title="Keluar (Logout)"
+                    className="inline-flex items-center gap-1 rounded-lg bg-red-50 px-2 py-1 text-xs font-semibold text-red-700 ring-1 ring-red-200/80 transition hover:bg-red-100"
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                    <span>Keluar</span>
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </header>

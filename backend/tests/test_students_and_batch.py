@@ -4,13 +4,14 @@ import cv2
 import fitz
 import pytest
 from fastapi.testclient import TestClient
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
 from app.core.database import Base, get_db
 from app.main import create_app
+from app.services.omr.batch_helper import compute_equated_scores
 from app.services.omr.layout import render_ljk_template
 from app.services.omr.question_sheet_parser import parse_question_sheet_text
 from app.services.students.matcher import compute_name_similarity
@@ -183,13 +184,42 @@ def test_import_excel_batch_pdf_omr_and_export(client: TestClient):
     assert len(missing) == 1
     assert missing[0]["full_name"] == "Dewi Lestari"
 
-    # 6. Cek export Excel & CSV
+    # 6. Cek export Excel & CSV (Nilai Murni 0-10, Pondok 3-9,9, Rapor Negeri 70-95)
     xlsx_res = client.get(f"/api/v1/exams/{exam_id}/export/xlsx")
     assert xlsx_res.status_code == 200
-    assert len(xlsx_res.content) > 1000
+    loaded_wb = load_workbook(io.BytesIO(xlsx_res.content))
+    ws_rekap = loaded_wb["Rekap Nilai"]
+    header_vals = [ws_rekap.cell(row=4, column=c).value for c in range(1, 9)]
+    assert header_vals == [
+        "No",
+        "NIS / ID",
+        "Nama Siswa",
+        "Kelas",
+        "Nilai Murni (0-10)",
+        "Nilai Pondok (3-9,9)",
+        "Nilai Rapor Negeri (70-95)",
+        "Predikat",
+    ]
+    # Muhammad Rizky (100% -> murni 10 bulat, pondok 9.9, negeri 95)
+    assert ws_rekap.cell(row=5, column=5).value == 10
+    assert isinstance(ws_rekap.cell(row=5, column=5).value, int)
+    assert ws_rekap.cell(row=5, column=6).value == 9.9
+    assert ws_rekap.cell(row=5, column=7).value == 95
+    # Siti Aminah (80% -> murni 8 bulat tanpa .0, pondok 8.5, negeri 90)
+    assert ws_rekap.cell(row=6, column=5).value == 8
+    assert isinstance(ws_rekap.cell(row=6, column=5).value, int)
+    assert ws_rekap.cell(row=6, column=6).value == 8.5
+    assert ws_rekap.cell(row=6, column=7).value == 90
+    # Dewi Lestari (Belum Mengumpulkan -> '-' tidak ikut dikatrol jadi 3 atau 70)
+    assert ws_rekap.cell(row=7, column=5).value == "-"
+    assert ws_rekap.cell(row=7, column=6).value == "-"
+    assert ws_rekap.cell(row=7, column=7).value == "-"
 
     csv_res = client.get(f"/api/v1/exams/{exam_id}/export/csv")
     assert csv_res.status_code == 200
+    assert "Nilai Murni (0-10)" in csv_res.text
+    assert "Nilai Pondok (3-9,9)" in csv_res.text
+    assert "Nilai Rapor Negeri (70-95)" in csv_res.text
     assert "Muhammad Rizky Ramadhan" in csv_res.text
     assert "Dewi Lestari" in csv_res.text
     assert "Belum Mengumpulkan" in csv_res.text
@@ -221,3 +251,18 @@ def test_import_excel_batch_pdf_omr_and_export(client: TestClient):
     clr_res = client.put("/api/v1/ai/config", json={"clear_key": True})
     assert clr_res.status_code == 200
     assert clr_res.json()["has_gemini_key"] is False
+
+
+def test_equated_scores_pondok_and_negeri_rules():
+    # Skor 0 -> murni 0 (int), pondok 3 (int), negeri 70
+    assert compute_equated_scores(0.0) == (0, 3, 70)
+    # Skor di bawah 30 (murni 2 < 3) -> pondok terangkat ke 4.4, negeri 75
+    assert compute_equated_scores(20.0) == (2, 4.4, 75)
+    # Skor pecahan 82.5 -> murni 8.3 (maks 1 desimal ROUND_HALF_UP), pondok 8.7, negeri 91
+    assert compute_equated_scores(82.5) == (8.3, 8.7, 91)
+    # Skor bulat 70 -> murni 7 (int tanpa .0), pondok 7.8, negeri 88
+    murni, pondok, negeri = compute_equated_scores(70.0)
+    assert (murni, pondok, negeri) == (7, 7.8, 88)
+    assert isinstance(murni, int)
+    # Skor sempurna 100 -> murni 10 (int), pondok 9.9, negeri 95
+    assert compute_equated_scores(100.0) == (10, 9.9, 95)

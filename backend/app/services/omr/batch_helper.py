@@ -1,5 +1,6 @@
 import csv
 import io
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 import cv2
@@ -103,25 +104,62 @@ def _score_predicate(pct: float) -> str:
     return "D"
 
 
+def _round_half_up_1dec(val: float) -> int | float:
+    """Membulatkan maksimal 1 angka di belakang koma (ROUND_HALF_UP); bulat penuh jadi int."""
+    quantized = Decimal(str(val)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+    if quantized == quantized.to_integral_value():
+        return int(quantized)
+    return float(quantized)
+
+
+def _round_half_up_int(val: float) -> int:
+    """Membulatkan ke bilangan bulat terdekat memakai aturan sekolah (0,5 ke atas)."""
+    return int(Decimal(str(val)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _format_comma_1dec(num: int | float) -> str:
+    """Format teks CSV ramah Indonesia: bulat tanpa koma ('8'), desimal maks 1 ('8,3')."""
+    if isinstance(num, int) or float(num).is_integer():
+        return str(int(num))
+    return f"{num:.1f}".replace(".", ",")
+
+
+def compute_equated_scores(pct_0_100: float) -> tuple[int | float, int | float, int]:
+    """Menghitung (Nilai Murni 0-10, Nilai Pondok 3-9,9, Nilai Rapor Negeri 70-95)."""
+    clamped_pct = max(0.0, min(100.0, float(pct_0_100)))
+
+    # 1. Nilai murni puluhan -> satuan (0 - 10), maks 1 angka di belakang koma jika ada
+    murni_satuan = _round_half_up_1dec(clamped_pct / 10.0)
+
+    # 2. Penyetaraan Nilai Pondok: rentang 3 s/d 9,9 (maks 1 angka di belakang koma jika ada)
+    pondok_raw = 3.0 + (clamped_pct / 100.0) * (9.9 - 3.0)
+    nilai_pondok = _round_half_up_1dec(min(9.9, max(3.0, pondok_raw)))
+
+    # 3. Penyetaraan Nilai Rapor Negeri: rentang puluhan 70 s/d 95
+    negeri_raw = 70.0 + (clamped_pct / 100.0) * (95.0 - 70.0)
+    nilai_negeri = min(95, max(70, _round_half_up_int(negeri_raw)))
+
+    return murni_satuan, nilai_pondok, nilai_negeri
+
+
 def build_gradebook_csv(
     exam: Exam,
     submissions: list[Submission],
     missing_students: list[Student],
 ) -> bytes:
-    """Menghasilkan rekap nilai kelas skala 0-100 dalam format CSV UTF-8."""
+    """Menghasilkan rekap nilai kelas (Satuan, Pondok 3-9,9, Negeri 70-95) dalam CSV UTF-8."""
     buf = io.StringIO()
     writer = csv.writer(buf)
-    exam_max = round(sum(exam.correct_score * float(q.weight) for q in exam.questions), 2) or 100.0
     writer.writerow(
         [
             "No",
             "NIS / ID",
             "Nama Siswa",
             "Kelas",
-            "Nilai Akhir (0-100)",
+            "Nilai Murni (0-10)",
+            "Nilai Pondok (3-9,9)",
+            "Nilai Rapor Negeri (70-95)",
             "Predikat",
-            "Poin Diperoleh",
-            "Poin Maks",
             "Benar",
             "Salah",
             "Kosong",
@@ -129,17 +167,17 @@ def build_gradebook_csv(
         ]
     )
     for idx, sub in enumerate(submissions, start=1):
-        nilai_100 = round(sub.percentage, 1)
+        murni_10, pondok_10, negeri_100 = compute_equated_scores(sub.percentage)
         writer.writerow(
             [
                 idx,
                 sub.student_identifier or "-",
                 sub.student_name,
                 sub.class_name or exam.target_class or "-",
-                f"{nilai_100:.1f}",
-                _score_predicate(nilai_100),
-                round(sub.total_score, 1),
-                round(sub.max_score, 1),
+                _format_comma_1dec(murni_10),
+                _format_comma_1dec(pondok_10),
+                negeri_100,
+                _score_predicate(sub.percentage),
                 sub.correct_count,
                 sub.wrong_count,
                 sub.blank_count,
@@ -154,10 +192,10 @@ def build_gradebook_csv(
                 stu.student_identifier or "-",
                 stu.full_name,
                 stu.class_name or "-",
-                "0.0",
                 "-",
-                0,
-                exam_max,
+                "-",
+                "-",
+                "-",
                 0,
                 0,
                 exam.total_questions,
@@ -172,17 +210,19 @@ def build_gradebook_xlsx(
     submissions: list[Submission],
     missing_students: list[Student],
 ) -> bytes:
-    """Menghasilkan buku nilai Excel (.xlsx) skala 0-100 lengkap dengan rincian per nomor."""
+    """Menghasilkan buku nilai Excel (.xlsx) lengkap dengan Nilai Satuan, Pondok, & Negeri."""
     wb = Workbook()
     ws_summary = wb.active
     assert ws_summary is not None
     ws_summary.title = "Rekap Nilai"
 
     header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    pondok_fill = PatternFill(start_color="065F46", end_color="065F46", fill_type="solid")
+    negeri_fill = PatternFill(start_color="1E40AF", end_color="1E40AF", fill_type="solid")
     header_font = Font(color="FFFFFF", bold=True)
-    exam_max = round(sum(exam.correct_score * float(q.weight) for q in exam.questions), 2) or 100.0
+    center_align = Alignment(horizontal="center")
 
-    ws_summary.append([f"REKAP NILAI (SKALA 0-100): {exam.title}"])
+    ws_summary.append([f"REKAP NILAI UJIAN: {exam.title}"])
     ws_summary.append(
         [
             f"Mata Pelajaran: {exam.subject or 'Umum'}",
@@ -197,10 +237,10 @@ def build_gradebook_xlsx(
         "NIS / ID",
         "Nama Siswa",
         "Kelas",
-        "Nilai Akhir (0-100)",
+        "Nilai Murni (0-10)",
+        "Nilai Pondok (3-9,9)",
+        "Nilai Rapor Negeri (70-95)",
         "Predikat",
-        "Poin Diperoleh",
-        "Poin Maks",
         "Benar",
         "Salah",
         "Kosong",
@@ -210,28 +250,45 @@ def build_gradebook_xlsx(
     header_row_idx = ws_summary.max_row
     for col_idx in range(1, len(cols) + 1):
         cell = ws_summary.cell(row=header_row_idx, column=col_idx)
-        cell.fill = header_fill
+        if col_idx == 6:
+            cell.fill = pondok_fill
+        elif col_idx == 7:
+            cell.fill = negeri_fill
+        else:
+            cell.fill = header_fill
         cell.font = header_font
-        cell.alignment = Alignment(horizontal="center")
+        cell.alignment = center_align
 
     for idx, sub in enumerate(submissions, start=1):
-        nilai_100 = round(sub.percentage, 1)
+        murni_10, pondok_10, negeri_100 = compute_equated_scores(sub.percentage)
         ws_summary.append(
             [
                 idx,
                 sub.student_identifier or "-",
                 sub.student_name,
                 sub.class_name or exam.target_class or "-",
-                nilai_100,
-                _score_predicate(nilai_100),
-                round(sub.total_score, 1),
-                round(sub.max_score, 1),
+                murni_10,
+                pondok_10,
+                negeri_100,
+                _score_predicate(sub.percentage),
                 sub.correct_count,
                 sub.wrong_count,
                 sub.blank_count,
                 "Perlu Review" if sub.needs_review else "Selesai",
             ]
         )
+        cur_row = ws_summary.max_row
+        # Format 0.# menampilkan bulat tanpa '.0' (misal 8) & maks 1 desimal bila ada (misal 8,3)
+        for c_idx in (5, 6):
+            score_cell = ws_summary.cell(row=cur_row, column=c_idx)
+            score_cell.number_format = (
+                "0" if isinstance(score_cell.value, int) else "0.0"
+            )
+            score_cell.alignment = center_align
+        negeri_cell = ws_summary.cell(row=cur_row, column=7)
+        negeri_cell.number_format = "0"
+        negeri_cell.alignment = center_align
+        ws_summary.cell(row=cur_row, column=8).alignment = center_align
 
     start_missing = len(submissions) + 1
     for offset, stu in enumerate(missing_students):
@@ -241,16 +298,19 @@ def build_gradebook_xlsx(
                 stu.student_identifier or "-",
                 stu.full_name,
                 stu.class_name or "-",
-                0.0,
                 "-",
-                0,
-                exam_max,
+                "-",
+                "-",
+                "-",
                 0,
                 0,
                 exam.total_questions,
                 "Belum Mengumpulkan",
             ]
         )
+        cur_row = ws_summary.max_row
+        for c_idx in (5, 6, 7, 8):
+            ws_summary.cell(row=cur_row, column=c_idx).alignment = center_align
 
     for col_cells in ws_summary.columns:
         max_len = max(len(str(c.value or "")) for c in col_cells)

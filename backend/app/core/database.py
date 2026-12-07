@@ -1,3 +1,4 @@
+import os
 from collections.abc import Generator
 
 from sqlalchemy import create_engine, inspect, text
@@ -18,7 +19,12 @@ def normalize_database_url(raw_url: str) -> str:
 
 
 def _build_engine():
-    db_url = normalize_database_url(settings.database_url)
+    raw_db_url = (
+        os.getenv("DATABASE_URL")
+        or os.getenv("POSTGRES_URL")
+        or settings.database_url
+    )
+    db_url = normalize_database_url(raw_db_url)
     connect_args = {}
     if db_url.startswith("sqlite"):
         connect_args = {"check_same_thread": False}
