@@ -44,6 +44,7 @@ def ensure_schema_columns(target_engine: Engine) -> None:
     inspector = inspect(target_engine)
     migrations = {
         "exams": {
+            "teacher_id": "INTEGER",
             "target_class": "VARCHAR(80)",
             "grading_mode": "VARCHAR(32) DEFAULT 'omr_hybrid'",
             "arabic_mode": "VARCHAR(32) DEFAULT 'standard'",

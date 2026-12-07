@@ -175,45 +175,19 @@ export default function LoginPage() {
             <div className="mb-6">
               <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 ring-1 ring-indigo-100">
                 {isRegister ? <UserPlus className="h-3 w-3" /> : <LockKeyhole className="h-3 w-3" />}
-                {isRegister
-                  ? status?.has_teacher
-                    ? "Pendaftaran guru tambahan"
-                    : "Buat akun guru baru"
-                  : "Masuk sebagai guru"}
+                {isRegister ? "Daftar akun guru mandiri" : "Masuk sebagai guru"}
               </span>
               <h2 className="mt-3 text-2xl font-bold tracking-tight text-slate-900">
-                {isRegister ? "Daftar akun guru" : "Selamat datang kembali"}
+                {isRegister ? "Buat akun guru baru" : "Selamat datang kembali"}
               </h2>
               <p className="mt-1.5 text-sm text-slate-500">
                 {isRegister
-                  ? status?.has_teacher
-                    ? "Akun utama sekolah sudah aktif. Pendaftaran guru baru dibuat oleh admin setelah masuk."
-                    : "Belum punya akun? Buat akun guru pertama untuk mulai mengoreksi."
-                  : "Masuk dengan username & password akun guru Anda (mis. zhidan07) untuk membuka data ujian dan nilai."}
+                  ? "Buat akun pribadi Anda. Paket ujian tersimpan terpisah per guru dengan database siswa sekolah yang sama."
+                  : "Masuk dengan username & password akun guru Anda (mis. zhidan07) untuk membuka ruang kerja ujian Anda."}
               </p>
             </div>
 
-            {isRegister && status?.has_teacher ? (
-              <div className="space-y-4">
-                <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-3 text-xs leading-relaxed text-indigo-900">
-                  Demi keamanan data nilai siswa, pendaftaran mandiri ditutup setelah akun admin
-                  guru aktif. Silakan masuk terlebih dahulu, lalu tambahkan akun guru lain melalui
-                  tombol <strong>+ Guru</strong> di kanan atas.
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode("login");
-                    setError(null);
-                  }}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm shadow-indigo-200 transition hover:bg-indigo-700"
-                >
-                  Ke halaman Masuk (Sudah Punya Akun)
-                  <ArrowRight className="h-4 w-4" />
-                </button>
-              </div>
-            ) : (
-              <form onSubmit={handleSubmit} className="space-y-4">
+            <form onSubmit={handleSubmit} className="space-y-4">
               {isRegister && (
                 <label className="block">
                   <span className="mb-1.5 block text-xs font-semibold text-slate-700">
@@ -295,13 +269,12 @@ export default function LoginPage() {
                 )}
               </button>
             </form>
-            )}
 
-            {status?.has_teacher && (
-              <p className="mt-5 text-center text-xs text-slate-500">
-                Guru lain yang butuh akun dapat ditambahkan dari menu akun setelah login.
-              </p>
-            )}
+            <p className="mt-5 text-center text-xs text-slate-500">
+              {isRegister
+                ? "Setiap guru memiliki ruang ujian & nilai tersendiri; daftar siswa sekolah terhubung bersama."
+                : "Belum punya akun guru? Pilih tab Daftar Akun Baru di atas."}
+            </p>
           </div>
 
           <p className="mt-6 text-center text-[11px] text-slate-400">

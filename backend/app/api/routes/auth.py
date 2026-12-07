@@ -54,15 +54,7 @@ def register(
     response: Response,
     db: DbSession,
 ) -> Teacher:
-    """Membuat akun guru pertama. Setelah ada akun, penambahan lewat /auth/teachers."""
-    if db.query(Teacher).count() > 0:
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "Akun guru sudah tersedia. Silakan login, lalu tambahkan akun guru baru "
-                "dari menu akun di kanan atas."
-            ),
-        )
+    """Mendaftarkan akun guru mandiri (ruang kerja ujian terpisah per akun, siswa bersama)."""
     teacher = _create_teacher(db, payload)
     raw_token = create_session(db, teacher)
     teacher.last_login_at = datetime.now(timezone.utc)

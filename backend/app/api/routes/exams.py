@@ -54,14 +54,15 @@ from app.services.students.matcher import (
     format_roster_for_ai,
     match_student_in_db,
 )
+from app.services.teacher_auth import CurrentTeacher
 
 router = APIRouter(tags=["exams-and-grading"])
 DbSession = Annotated[Session, Depends(get_db)]
 
 
-def _get_exam_or_404(db: Session, exam_id: int) -> Exam:
+def _get_exam_or_404(db: Session, exam_id: int, teacher_id: int) -> Exam:
     exam = db.get(Exam, exam_id)
-    if exam is None:
+    if exam is None or exam.teacher_id != teacher_id:
         raise HTTPException(status_code=404, detail="Ujian tidak ditemukan.")
     return exam
 
@@ -98,9 +99,9 @@ def _omr_mc_count(exam: Exam) -> int:
     return mc if mc > 0 else exam.total_questions
 
 
-def _get_submission_or_404(db: Session, submission_id: int) -> Submission:
+def _get_submission_or_404(db: Session, submission_id: int, teacher_id: int) -> Submission:
     submission = db.get(Submission, submission_id)
-    if submission is None:
+    if submission is None or submission.exam is None or submission.exam.teacher_id != teacher_id:
         raise HTTPException(status_code=404, detail="Lembar jawaban tidak ditemukan.")
     return submission
 
@@ -512,17 +513,18 @@ async def _process_single_omr_image(
 
 
 @router.get("/exams", response_model=list[ExamSummary])
-def list_exams(db: DbSession) -> list[Exam]:
+def list_exams(db: DbSession, teacher: CurrentTeacher) -> list[Exam]:
     return (
         db.query(Exam)
         .options(joinedload(Exam.questions))
+        .filter(Exam.teacher_id == teacher.id)
         .order_by(Exam.created_at.desc())
         .all()
     )
 
 
 @router.post("/exams", response_model=ExamDetail, status_code=status.HTTP_201_CREATED)
-def create_exam(payload: ExamCreate, db: DbSession) -> Exam:
+def create_exam(payload: ExamCreate, db: DbSession, teacher: CurrentTeacher) -> Exam:
     if len(payload.questions) != payload.total_questions:
         raise HTTPException(
             status_code=400,
@@ -552,6 +554,7 @@ def create_exam(payload: ExamCreate, db: DbSession) -> Exam:
             )
 
     exam = Exam(
+        teacher_id=teacher.id,
         title=payload.title.strip(),
         subject=payload.subject.strip() if payload.subject else None,
         target_class=payload.target_class.strip() if payload.target_class else None,
@@ -581,8 +584,8 @@ def create_exam(payload: ExamCreate, db: DbSession) -> Exam:
 
 
 @router.get("/exams/{exam_id}", response_model=ExamDetail)
-def get_exam(exam_id: int, db: DbSession) -> Exam:
-    return _get_exam_or_404(db, exam_id)
+def get_exam(exam_id: int, db: DbSession, teacher: CurrentTeacher) -> Exam:
+    return _get_exam_or_404(db, exam_id, teacher.id)
 
 
 @router.put("/exams/{exam_id}/questions", response_model=ExamDetail)
@@ -590,9 +593,10 @@ def update_exam_questions(
     exam_id: int,
     payload: ExamQuestionsUpdate,
     db: DbSession,
+    teacher: CurrentTeacher,
 ) -> Exam:
     """Memperbarui kunci jawaban ujian dan menghitung ulang lembar jawaban yang ada."""
-    exam = _get_exam_or_404(db, exam_id)
+    exam = _get_exam_or_404(db, exam_id, teacher.id)
     total_q = len(payload.questions)
     allowed_choices = set(CHOICE_LETTERS[: payload.choices_count])
 
@@ -762,9 +766,9 @@ def _unlink_paths(file_paths: list[str]) -> None:
 
 
 @router.delete("/exams/{exam_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_exam(exam_id: int, db: DbSession) -> Response:
+def delete_exam(exam_id: int, db: DbSession, teacher: CurrentTeacher) -> Response:
     """Menghapus paket ujian beserta seluruh soal, hasil koreksi, dan berkas terkait."""
-    exam = _get_exam_or_404(db, exam_id)
+    exam = _get_exam_or_404(db, exam_id, teacher.id)
 
     file_paths: list[str] = []
     if exam.question_sheet_path:
@@ -783,8 +787,8 @@ def delete_exam(exam_id: int, db: DbSession) -> Response:
 
 
 @router.get("/exams/{exam_id}/ljk-template")
-def download_ljk_template(exam_id: int, db: DbSession) -> Response:
-    exam = _get_exam_or_404(db, exam_id)
+def download_ljk_template(exam_id: int, db: DbSession, teacher: CurrentTeacher) -> Response:
+    exam = _get_exam_or_404(db, exam_id, teacher.id)
     sheet = render_ljk_template(
         title=exam.title,
         total_questions=_omr_mc_count(exam),
@@ -810,8 +814,9 @@ def grade_digital_submission(
     exam_id: int,
     payload: DigitalSubmissionCreate,
     db: DbSession,
+    teacher: CurrentTeacher,
 ) -> Submission:
-    exam = _get_exam_or_404(db, exam_id)
+    exam = _get_exam_or_404(db, exam_id, teacher.id)
     roster = _roster_for_exam(db, exam)
     match = match_student_in_db(
         candidates=roster,
@@ -857,10 +862,11 @@ async def grade_omr_submission(
     exam_id: int,
     file: Annotated[UploadFile, File()],
     db: DbSession,
+    teacher: CurrentTeacher,
     student_name: Annotated[str | None, Form(max_length=150)] = None,
     student_identifier: Annotated[str | None, Form(max_length=64)] = None,
 ) -> Submission:
-    exam = _get_exam_or_404(db, exam_id)
+    exam = _get_exam_or_404(db, exam_id, teacher.id)
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="File gambar kosong.")
@@ -897,10 +903,11 @@ async def grade_batch_omr_submissions(
     exam_id: int,
     files: Annotated[list[UploadFile], File()],
     db: DbSession,
+    teacher: CurrentTeacher,
     pdf_mode: Annotated[str, Form()] = "auto",
 ) -> BatchGradingResponse:
     """Mengoreksi puluhan gambar LJK atau PDF multi-halaman sekaligus & mencocokkan nama siswa."""
-    exam = _get_exam_or_404(db, exam_id)
+    exam = _get_exam_or_404(db, exam_id, teacher.id)
     if not files:
         raise HTTPException(status_code=400, detail="Pilih minimal satu berkas gambar atau PDF.")
 
@@ -1025,8 +1032,10 @@ async def grade_batch_omr_submissions(
 
 
 @router.get("/exams/{exam_id}/submissions", response_model=list[SubmissionSummary])
-def list_submissions(exam_id: int, db: DbSession) -> list[Submission]:
-    _get_exam_or_404(db, exam_id)
+def list_submissions(
+    exam_id: int, db: DbSession, teacher: CurrentTeacher
+) -> list[Submission]:
+    _get_exam_or_404(db, exam_id, teacher.id)
     return (
         db.query(Submission)
         .filter(Submission.exam_id == exam_id)
@@ -1036,14 +1045,16 @@ def list_submissions(exam_id: int, db: DbSession) -> list[Submission]:
 
 
 @router.get("/exams/{exam_id}/missing-students", response_model=list[StudentOut])
-def get_missing_students(exam_id: int, db: DbSession) -> list[Student]:
-    exam = _get_exam_or_404(db, exam_id)
+def get_missing_students(
+    exam_id: int, db: DbSession, teacher: CurrentTeacher
+) -> list[Student]:
+    exam = _get_exam_or_404(db, exam_id, teacher.id)
     return _compute_missing_students(db, exam)
 
 
 @router.get("/exams/{exam_id}/export/csv")
-def export_exam_csv(exam_id: int, db: DbSession) -> Response:
-    exam = _get_exam_or_404(db, exam_id)
+def export_exam_csv(exam_id: int, db: DbSession, teacher: CurrentTeacher) -> Response:
+    exam = _get_exam_or_404(db, exam_id, teacher.id)
     subs = (
         db.query(Submission)
         .options(joinedload(Submission.results))
@@ -1061,8 +1072,8 @@ def export_exam_csv(exam_id: int, db: DbSession) -> Response:
 
 
 @router.get("/exams/{exam_id}/export/xlsx")
-def export_exam_xlsx(exam_id: int, db: DbSession) -> Response:
-    exam = _get_exam_or_404(db, exam_id)
+def export_exam_xlsx(exam_id: int, db: DbSession, teacher: CurrentTeacher) -> Response:
+    exam = _get_exam_or_404(db, exam_id, teacher.id)
     subs = (
         db.query(Submission)
         .options(joinedload(Submission.results))
@@ -1080,8 +1091,10 @@ def export_exam_xlsx(exam_id: int, db: DbSession) -> Response:
 
 
 @router.get("/exams/{exam_id}/analysis", response_model=list[ItemAnalysisStat])
-def get_item_analysis(exam_id: int, db: DbSession) -> list[ItemAnalysisStat]:
-    exam = _get_exam_or_404(db, exam_id)
+def get_item_analysis(
+    exam_id: int, db: DbSession, teacher: CurrentTeacher
+) -> list[ItemAnalysisStat]:
+    exam = _get_exam_or_404(db, exam_id, teacher.id)
     submissions = (
         db.query(Submission)
         .options(joinedload(Submission.results))
@@ -1117,22 +1130,24 @@ def get_item_analysis(exam_id: int, db: DbSession) -> list[ItemAnalysisStat]:
 
 
 @router.get("/submissions/{submission_id}", response_model=SubmissionDetail)
-def get_submission(submission_id: int, db: DbSession) -> Submission:
-    return _get_submission_or_404(db, submission_id)
+def get_submission(submission_id: int, db: DbSession, teacher: CurrentTeacher) -> Submission:
+    return _get_submission_or_404(db, submission_id, teacher.id)
 
 
 @router.get("/submissions/{submission_id}/overlay")
-def get_submission_overlay(submission_id: int, db: DbSession) -> FileResponse:
-    submission = _get_submission_or_404(db, submission_id)
+def get_submission_overlay(
+    submission_id: int, db: DbSession, teacher: CurrentTeacher
+) -> FileResponse:
+    submission = _get_submission_or_404(db, submission_id, teacher.id)
     if not submission.overlay_file_path or not Path(submission.overlay_file_path).exists():
         raise HTTPException(status_code=404, detail="Gambar overlay tidak tersedia.")
     return FileResponse(submission.overlay_file_path, media_type="image/png")
 
 
 @router.delete("/submissions/{submission_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_submission(submission_id: int, db: DbSession) -> Response:
+def delete_submission(submission_id: int, db: DbSession, teacher: CurrentTeacher) -> Response:
     """Menghapus satu lembar jawaban siswa beserta rincian hasil dan berkas gambarnya."""
-    submission = _get_submission_or_404(db, submission_id)
+    submission = _get_submission_or_404(db, submission_id, teacher.id)
     file_paths: list[str] = []
     if submission.original_file_path:
         file_paths.append(submission.original_file_path)
@@ -1151,8 +1166,9 @@ def review_submission(
     submission_id: int,
     payload: SubmissionReviewRequest,
     db: DbSession,
+    teacher: CurrentTeacher,
 ) -> Submission:
-    submission = _get_submission_or_404(db, submission_id)
+    submission = _get_submission_or_404(db, submission_id, teacher.id)
     exam = submission.exam
 
     if payload.student_id is not None:
@@ -1311,11 +1327,12 @@ def update_ai_config(payload: AIConfigUpdate) -> dict[str, str | bool]:
 async def upload_question_sheet(
     exam_id: int,
     db: DbSession,
+    teacher: CurrentTeacher,
     file: Annotated[UploadFile | None, File()] = None,
     notes: Annotated[str | None, Form()] = None,
 ) -> Exam:
     """Mengunggah lembar soal referensi & menyinkronkan struktur soal (PG, Isian, Esai)."""
-    exam = _get_exam_or_404(db, exam_id)
+    exam = _get_exam_or_404(db, exam_id, teacher.id)
     cleaned_notes = notes.replace("\r\n", "\n").strip()[:28000] if notes is not None else None
 
     if file is None and notes is None:
@@ -1407,8 +1424,10 @@ async def upload_question_sheet(
 
 
 @router.get("/exams/{exam_id}/question-sheet")
-def download_question_sheet(exam_id: int, db: DbSession) -> FileResponse:
-    exam = _get_exam_or_404(db, exam_id)
+def download_question_sheet(
+    exam_id: int, db: DbSession, teacher: CurrentTeacher
+) -> FileResponse:
+    exam = _get_exam_or_404(db, exam_id, teacher.id)
     if not exam.question_sheet_path or not Path(exam.question_sheet_path).exists():
         raise HTTPException(status_code=404, detail="Lembar soal referensi belum diunggah.")
     return FileResponse(exam.question_sheet_path)
@@ -1418,9 +1437,10 @@ def download_question_sheet(exam_id: int, db: DbSession) -> FileResponse:
 async def run_submission_ai_analysis(
     submission_id: int,
     db: DbSession,
+    teacher: CurrentTeacher,
 ) -> Submission:
     """Menjalankan analisis AI mendalam pada lembar jawaban beserta referensi lembar soal."""
-    submission = _get_submission_or_404(db, submission_id)
+    submission = _get_submission_or_404(db, submission_id, teacher.id)
     analysis = await analyze_submission_with_ai(submission.exam, submission)
     submission.ai_analysis_json = analysis
     db.commit()
@@ -1432,9 +1452,10 @@ async def run_submission_ai_analysis(
 async def regrade_submission_with_ai(
     submission_id: int,
     db: DbSession,
+    teacher: CurrentTeacher,
 ) -> Submission:
     """Mengoreksi ulang seluruh butir (PG + Istilah + Esai Arab/Latin) via Gemini 4."""
-    submission = _get_submission_or_404(db, submission_id)
+    submission = _get_submission_or_404(db, submission_id, teacher.id)
     exam = submission.exam
     if not settings.gemini_api_key:
         raise HTTPException(
