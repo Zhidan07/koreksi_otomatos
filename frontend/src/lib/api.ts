@@ -452,14 +452,29 @@ export const api = {
       fd.append("files", f);
     }
     fd.append("pdf_mode", pdfMode);
-    return requestJson<BatchGradingResponse>(
-      `${API_BASE_URL}/exams/${examId}/submissions/batch-omr`,
-      {
-        method: "POST",
-        body: fd,
-      },
-      AI_GRADING_TIMEOUT_MS,
-    );
+    const sentMb = (compressed.reduce((sum, f) => sum + f.size, 0) / 1_000_000)
+      .toFixed(2)
+      .replace(".", ",");
+    try {
+      return await requestJson<BatchGradingResponse>(
+        `${API_BASE_URL}/exams/${examId}/submissions/batch-omr`,
+        {
+          method: "POST",
+          body: fd,
+        },
+        AI_GRADING_TIMEOUT_MS,
+      );
+    } catch (err) {
+      // Sertakan ukuran yang benar-benar terkirim agar mudah dibedakan:
+      // payload masih besar (kompresi tidak jalan) vs. ditolak karena hal lain.
+      if (err instanceof ApiError && err.status === 413) {
+        throw new ApiError(
+          `${err.message} (Yang dikirim: ${compressed.length} berkas, ${sentMb} MB.)`,
+          413,
+        );
+      }
+      throw err;
+    }
   },
   uploadOmrSubmission: async (examId: number, formData: FormData) => {
     const prepared = await prepareCompressedFormData(formData);

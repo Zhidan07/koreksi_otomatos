@@ -910,6 +910,14 @@ export default function HomePage() {
                 <span className="text-sm font-bold text-slate-900">Koreksi Otomatos</span>
               </div>
 
+              {/* Penanda build: bukti cepat apakah browser memuat bundle terbaru */}
+              <span
+                title="Versi build aplikasi yang sedang dimuat browser ini"
+                className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-500"
+              >
+                build {(process.env.NEXT_PUBLIC_BUILD_SHA ?? "dev").slice(0, 7)}
+              </span>
+
               {/* Segmented Switcher Beranda vs Studio */}
               <div className="inline-flex rounded-xl bg-slate-100 p-1">
                 <button

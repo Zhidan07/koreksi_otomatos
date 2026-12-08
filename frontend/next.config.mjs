@@ -3,6 +3,11 @@ const apiProxyTarget = process.env.API_PROXY_TARGET ?? "http://127.0.0.1:8000";
 
 const nextConfig = {
   ...(process.env.NEXT_OUTPUT === "standalone" ? { output: "standalone" } : {}),
+  env: {
+    // Penanda build: dipakai UI untuk memastikan browser memuat versi terbaru,
+    // bukan bundle lama dari cache.
+    NEXT_PUBLIC_BUILD_SHA: process.env.VERCEL_GIT_COMMIT_SHA ?? "dev",
+  },
   experimental: {
     // Perpanjang batas waktu proxy bawaan Next.js (default 30 detik -> 300 detik)
     // agar koreksi AI Vision multi-halaman (25-45 detik) tidak diputus ECONNRESET.
