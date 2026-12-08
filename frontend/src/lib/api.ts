@@ -1,3 +1,9 @@
+import {
+  compressFilesWithinBudget,
+  compressImageFile,
+  VERCEL_SAFE_UPLOAD_BYTES,
+} from "./imageCompress";
+
 export const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_BASE_URL?.trim() || "/api/v1";
 
@@ -192,6 +198,10 @@ async function requestJson<T>(
     }
     if (!res.ok) {
       let message = `Request gagal (${res.status})`;
+      if (res.status === 413) {
+        message =
+          "Ukuran berkas terlalu besar untuk sekali kirim (batas server 4,5 MB). Pisahkan PDF berhalaman banyak atau kurangi jumlah file per unggahan.";
+      }
       try {
         const body = await res.json();
         if (typeof body?.detail === "string") {
@@ -224,6 +234,35 @@ async function requestJson<T>(
     clearTimeout(timer);
     externalSignal?.removeEventListener("abort", abortFromCaller);
   }
+}
+
+function assertTotalWithinVercelLimit(files: File[]) {
+  const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+  if (totalBytes <= VERCEL_SAFE_UPLOAD_BYTES) return;
+  const mb = (totalBytes / (1024 * 1024)).toFixed(1).replace(".", ",");
+  const names = files.map((f) => f.name).slice(0, 2).join(", ");
+  throw new ApiError(
+    `Ukuran berkas (${names}${files.length > 2 ? ", ..." : ""}) masih ${mb} MB dan melewati batas 4,5 MB sekali kirim. Pisahkan PDF berhalaman banyak atau unggah foto/halaman per siswa.`,
+    413,
+  );
+}
+
+async function prepareCompressedFormData(formData: FormData): Promise<FormData> {
+  const out = new FormData();
+  const filesToCheck: File[] = [];
+  for (const [key, value] of formData.entries()) {
+    if (value instanceof File) {
+      const compressed = await compressImageFile(value, { maxDim: 1850, quality: 0.84 });
+      filesToCheck.push(compressed);
+      out.append(key, compressed);
+    } else {
+      out.append(key, value);
+    }
+  }
+  if (filesToCheck.length > 0) {
+    assertTotalWithinVercelLimit(filesToCheck);
+  }
+  return out;
 }
 
 export const api = {
@@ -384,11 +423,13 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
-  uploadQuestionSheet: (examId: number, formData: FormData) =>
-    requestJson<ExamDetail>(`${API_BASE_URL}/exams/${examId}/question-sheet`, {
+  uploadQuestionSheet: async (examId: number, formData: FormData) => {
+    const prepared = await prepareCompressedFormData(formData);
+    return requestJson<ExamDetail>(`${API_BASE_URL}/exams/${examId}/question-sheet`, {
       method: "POST",
-      body: formData,
-    }),
+      body: prepared,
+    });
+  },
   listSubmissions: (examId: number) =>
     requestJson<SubmissionSummary[]>(`${API_BASE_URL}/exams/${examId}/submissions`),
   getMissingStudents: (examId: number) =>
@@ -399,13 +440,15 @@ export const api = {
     requestJson<void>(`${API_BASE_URL}/submissions/${submissionId}`, {
       method: "DELETE",
     }),
-  uploadBatchOmr: (
+  uploadBatchOmr: async (
     examId: number,
     files: File[],
     pdfMode: "auto" | "single_student" | "per_2_pages" | "per_file" | "per_page" = "auto",
   ) => {
+    const compressed = await compressFilesWithinBudget(files, 3_600_000);
+    assertTotalWithinVercelLimit(compressed);
     const fd = new FormData();
-    for (const f of files) {
+    for (const f of compressed) {
       fd.append("files", f);
     }
     fd.append("pdf_mode", pdfMode);
@@ -418,15 +461,17 @@ export const api = {
       AI_GRADING_TIMEOUT_MS,
     );
   },
-  uploadOmrSubmission: (examId: number, formData: FormData) =>
-    requestJson<SubmissionDetail>(
+  uploadOmrSubmission: async (examId: number, formData: FormData) => {
+    const prepared = await prepareCompressedFormData(formData);
+    return requestJson<SubmissionDetail>(
       `${API_BASE_URL}/exams/${examId}/submissions/omr`,
       {
         method: "POST",
-        body: formData,
+        body: prepared,
       },
       AI_GRADING_TIMEOUT_MS,
-    ),
+    );
+  },
   runAiAnalysis: (submissionId: number) =>
     requestJson<SubmissionDetail>(
       `${API_BASE_URL}/submissions/${submissionId}/ai-analyze`,

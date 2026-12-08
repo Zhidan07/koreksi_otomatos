@@ -545,7 +545,7 @@ export default function HomePage() {
     try {
       if (sendTogetherAsGroup) {
         setUploadProgress(
-          `Menggabungkan & mengoreksi ${batchFiles.length} halaman/foto...`,
+          `Mengompresi, menggabungkan & mengoreksi ${batchFiles.length} halaman/foto...`,
         );
         const res = await api.uploadBatchOmr(selectedExamId, batchFiles, pdfMode);
         totalProcessed += res.processed_count;
