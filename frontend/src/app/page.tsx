@@ -43,6 +43,7 @@ import { SubjectDatabaseModal } from "@/components/SubjectDatabaseModal";
 import { parseSmartAnswerKey } from "@/lib/answerKeyParser";
 import {
   api,
+  countPdfPages,
   type AIStatusResponse,
   type ExamSummary,
   type ItemAnalysisStat,
@@ -531,6 +532,48 @@ export default function HomePage() {
     let totalReview = 0;
     let lastSingleSubmissionId: number | null = null;
 
+    const examId = selectedExamId;
+    // Satu permintaan maksimal 3 halaman PDF. PDF satu kelas (20-40 halaman) yang
+    // dikirim sekaligus memakan waktu > batas Vercel, lalu koneksi putus
+    // ("Failed to fetch") tanpa pesan yang jelas.
+    const PDF_CHUNK_PAGES = 3;
+
+    const uploadOneFile = async (file: File, label: string) => {
+      const isPdf = file.name.toLowerCase().endsWith(".pdf");
+      const pageCount = isPdf ? await countPdfPages(file) : 0;
+
+      if (isPdf && pageCount > PDF_CHUNK_PAGES) {
+        const chunkTotal = Math.ceil(pageCount / PDF_CHUNK_PAGES);
+        for (let start = 1; start <= pageCount; start += PDF_CHUNK_PAGES) {
+          const limit = Math.min(PDF_CHUNK_PAGES, pageCount - start + 1);
+          setUploadProgress(
+            `Mengoreksi ${file.name.slice(0, 24)} halaman ${start}-${start + limit - 1} ` +
+              `dari ${pageCount} (bagian ${Math.ceil(start / PDF_CHUNK_PAGES)}/${chunkTotal})...`,
+          );
+          // "per_page" agar halaman tidak digabung jadi satu siswa saat dipecah.
+          const res = await api.uploadBatchOmr(examId, [file], "per_page", { start, limit });
+          totalProcessed += res.processed_count;
+          totalMatched += res.auto_matched_count;
+          totalReview += res.needs_review_count;
+          if (res.submissions.length > 0) {
+            lastSingleSubmissionId = res.submissions[0].id;
+          }
+          await loadExamDetails(examId);
+        }
+        return;
+      }
+
+      setUploadProgress(`Mengoreksi berkas ${label}: ${file.name.slice(0, 28)}...`);
+      const res = await api.uploadBatchOmr(examId, [file], pdfMode);
+      totalProcessed += res.processed_count;
+      totalMatched += res.auto_matched_count;
+      totalReview += res.needs_review_count;
+      if (res.submissions.length > 0) {
+        lastSingleSubmissionId = res.submissions[0].id;
+      }
+      await loadExamDetails(examId);
+    };
+
     const hasWrittenExam =
       selectedExam !== null &&
       (selectedExam.short_answer_count > 0 ||
@@ -557,18 +600,7 @@ export default function HomePage() {
         await loadExamDetails(selectedExamId);
       } else {
         for (let idx = 0; idx < batchFiles.length; idx += 1) {
-          const currentFile = batchFiles[idx];
-          setUploadProgress(
-            `Mengoreksi berkas ${idx + 1}/${batchFiles.length}: ${currentFile.name.slice(0, 28)}...`,
-          );
-          const res = await api.uploadBatchOmr(selectedExamId, [currentFile], pdfMode);
-          totalProcessed += res.processed_count;
-          totalMatched += res.auto_matched_count;
-          totalReview += res.needs_review_count;
-          if (res.submissions.length > 0) {
-            lastSingleSubmissionId = res.submissions[0].id;
-          }
-          await loadExamDetails(selectedExamId);
+          await uploadOneFile(batchFiles[idx], `${idx + 1}/${batchFiles.length}`);
         }
       }
 

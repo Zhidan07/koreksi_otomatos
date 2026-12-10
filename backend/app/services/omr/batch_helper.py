@@ -15,15 +15,23 @@ from app.models.exam import Exam, Student, Submission
 def extract_sheets_from_upload_bytes(
     raw_bytes: bytes,
     filename: str,
+    page_start: int = 0,
+    page_limit: int | None = None,
 ) -> list[tuple[str, np.ndarray, bytes, str]]:
-    """Mengekstrak satu atau banyak lembar gambar BGR dari unggahan gambar atau PDF."""
+    """Mengekstrak satu atau banyak lembar gambar BGR dari unggahan gambar atau PDF.
+
+    `page_start` (0-based) dan `page_limit` membatasi halaman PDF yang dirender,
+    sehingga PDF satu kelas bisa diproses bertahap tanpa menghabiskan memori.
+    """
     suffix = Path(filename).suffix.lower()
     if suffix == ".pdf":
         doc = fitz.open(stream=raw_bytes, filetype="pdf")
         pages: list[tuple[str, np.ndarray, bytes, str]] = []
         stem = Path(filename).stem
         try:
-            for page_idx in range(len(doc)):
+            begin = max(0, page_start)
+            end = len(doc) if not page_limit else min(len(doc), begin + page_limit)
+            for page_idx in range(begin, end):
                 page = doc.load_page(page_idx)
                 pix = page.get_pixmap(dpi=180, alpha=False)
                 img_rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(

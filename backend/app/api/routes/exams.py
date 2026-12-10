@@ -944,8 +944,14 @@ async def grade_batch_omr_submissions(
     db: DbSession,
     teacher: CurrentTeacher,
     pdf_mode: Annotated[str, Form()] = "auto",
+    page_start: Annotated[int, Form()] = 0,
+    page_limit: Annotated[int, Form()] = 0,
 ) -> BatchGradingResponse:
-    """Mengoreksi puluhan gambar LJK atau PDF multi-halaman sekaligus & mencocokkan nama siswa."""
+    """Mengoreksi puluhan gambar LJK atau PDF multi-halaman sekaligus & mencocokkan nama siswa.
+
+    `page_start` (1-based) & `page_limit` opsional: dipakai klien untuk mengirim PDF
+    kelas besar beberapa halaman per permintaan agar tidak kehabisan waktu/memori.
+    """
     exam = _get_exam_or_404(db, exam_id, teacher.id)
     if not files:
         raise HTTPException(status_code=400, detail="Pilih minimal satu berkas gambar atau PDF.")
@@ -955,6 +961,7 @@ async def grade_batch_omr_submissions(
     has_non_mc = any(q.question_type != "multiple_choice" for q in exam.questions)
     normalized_pdf_mode = pdf_mode.strip().lower()
 
+    sliced_pdf_pages = page_limit > 0
     extracted_per_file: list[tuple[str, list[tuple[str, np.ndarray, bytes, str]]]] = []
     for upload in files:
         raw_bytes = await upload.read()
@@ -967,6 +974,8 @@ async def grade_batch_omr_submissions(
             sheets = extract_sheets_from_upload_bytes(
                 raw_bytes=raw_bytes,
                 filename=orig_filename,
+                page_start=max(0, page_start - 1),
+                page_limit=page_limit or None,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1021,12 +1030,16 @@ async def grade_batch_omr_submissions(
             graded_list.append(sub)
     else:
         for orig_filename, sheets in extracted_per_file:
-            combine_pdf_as_one_student = len(sheets) > 1 and (
-                normalized_pdf_mode == "per_file"
-                or (
-                    normalized_pdf_mode == "auto"
-                    and (has_non_mc or exam.grading_mode == "ai_vision")
-                    and len(sheets) <= 4
+            combine_pdf_as_one_student = (
+                not sliced_pdf_pages
+                and len(sheets) > 1
+                and (
+                    normalized_pdf_mode == "per_file"
+                    or (
+                        normalized_pdf_mode == "auto"
+                        and (has_non_mc or exam.grading_mode == "ai_vision")
+                        and len(sheets) <= 4
+                    )
                 )
             )
 

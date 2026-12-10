@@ -229,6 +229,16 @@ async function requestJson<T>(
         408,
       );
     }
+    // Fetch melempar TypeError saat koneksi putus (server menutup koneksi,
+    // sinyal HP hilang, atau proses server terlalu lama). Tanpa ini pesan
+    // yang muncul hanya "Failed to fetch" dari browser.
+    if (err instanceof TypeError) {
+      throw new ApiError(
+        "Koneksi ke server terputus sebelum balasan diterima. Periksa sinyal/Wi-Fi, " +
+          "lalu coba lagi. Untuk PDF satu kelas, unggah beberapa halaman per sekali kirim.",
+        0,
+      );
+    }
     throw err;
   } finally {
     clearTimeout(timer);
@@ -245,6 +255,22 @@ function assertTotalWithinVercelLimit(files: File[]) {
     `Ukuran berkas (${names}${files.length > 2 ? ", ..." : ""}) masih ${mb} MB dan melewati batas 4,5 MB sekali kirim. Pisahkan PDF berhalaman banyak atau unggah foto/halaman per siswa.`,
     413,
   );
+}
+
+/**
+ * Menghitung halaman PDF langsung dari isi berkas, tanpa pustaka tambahan.
+ * Dipakai untuk memecah unggahan PDF kelas besar menjadi beberapa permintaan pendek.
+ * Mengembalikan 0 bila jumlah halaman tidak bisa dibaca (fallback: kirim satu kali).
+ */
+export async function countPdfPages(file: File): Promise<number> {
+  try {
+    const buffer = await file.arrayBuffer();
+    const text = new TextDecoder("latin1").decode(buffer);
+    const matches = text.match(/\/Type\s*\/Page[^s]/g);
+    return matches ? matches.length : 0;
+  } catch {
+    return 0;
+  }
 }
 
 async function prepareCompressedFormData(formData: FormData): Promise<FormData> {
@@ -444,6 +470,7 @@ export const api = {
     examId: number,
     files: File[],
     pdfMode: "auto" | "single_student" | "per_2_pages" | "per_file" | "per_page" = "auto",
+    pageRange?: { start: number; limit: number },
   ) => {
     const compressed = await compressFilesWithinBudget(files, 3_600_000);
     assertTotalWithinVercelLimit(compressed);
@@ -452,6 +479,10 @@ export const api = {
       fd.append("files", f);
     }
     fd.append("pdf_mode", pdfMode);
+    if (pageRange) {
+      fd.append("page_start", String(pageRange.start));
+      fd.append("page_limit", String(pageRange.limit));
+    }
     const sentMb = (compressed.reduce((sum, f) => sum + f.size, 0) / 1_000_000)
       .toFixed(2)
       .replace(".", ",");
